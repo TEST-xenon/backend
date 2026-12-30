@@ -1,0 +1,83 @@
+# Encrypp Hosted MCP
+
+`mcp/` contains the hosted Encrypp MCP application, database schema/migrations,
+tests, operational scripts, and production Compose deployment template.
+
+This service always runs on Encrypp infrastructure:
+- **Browser agents** connect to hosted MCP to scan authorized GitHub repositories.
+- **Desktop agents** connect to hosted MCP; local folder scans run through the
+  installed scanner's outbound desktop bridge (there is no local STDIO MCP server).
+- **Authentication** uses Supabase OAuth 2.1 (Google and GitHub sign-in).
+- **Private GitHub repositories** require dual authorization: both the user and
+  the Encrypp GitHub App must have access to the repository.
+
+For local developer testing on `127.0.0.1:8090`, use the separate sibling folder
+[`../mcp-development/`](../mcp-development/README.md). Production MCP must run
+on infrastructure separate from `../oss-build/` (release signing).
+
+## Implementation status
+
+- **Implemented**:
+  - Hosted MCP HTTP API (`services/api/`), repository fetcher (`services/fetcher/`),
+    and isolated offline analyzer (`services/analyzer/`).
+  - Supabase OAuth 2.1 JWT verification (`RS256` / `ES256`), JWKS caching, RFC 9728
+    Protected Resource Metadata, and automatic account binding (`mcp.identities`).
+  - GitHub App dual authorization (`mcp.github_installations`, `mcp.github_repo_grants`),
+    OAuth state/token storage, and installation revalidation.
+  - Outbound desktop bridge pairing, job queue, and result upload endpoints.
+  - Postgres fair lease queue, heartbeats, expired-lease reaping, and atomic usage reservations.
+  - Operational database backup/restore scripts (`scripts/backup_db.sh`, `scripts/restore_db.sh`).
+- **Implemented, disabled by configuration (fail-closed, default `false`)**:
+  - `GITHUB_FETCH_ENABLED` and `GITHUB_EGRESS_FIREWALL_VERIFIED`: GitHub repository
+    fetching stays disabled until host-level outbound egress firewalling is verified.
+  - `BILLING_ENABLED`: Stripe checkout, portal, and webhook routes stay hidden (`404`)
+    until explicitly enabled with nonempty Stripe secret files.
+  - `GAP_FINDER_ENABLED`: Private deterministic gap finder stays disabled until
+    owner-supplied rules are mounted at `GAP_FINDER_RULES_HOST_DIR`.
+- **Requires owner credentials or infrastructure**:
+  - Supabase project URL and publishable key (`SUPABASE_PROJECT_URL`, `SUPABASE_PUBLISHABLE_KEY`).
+  - GitHub App ID, client ID/secret, private key, webhook secret, and token encryption key.
+  - Host secret files (defaults under `/etc/encrypp/secrets/`, configurable via `*_HOST_FILE` env vars).
+  - Verified host egress firewall on `fetcher`, TLS reverse proxy for `encrypp.com`, and Stripe credentials if enabling billing.
+- **Not implemented / not verified here**:
+  - Live production deployment and live third-party browser-client compatibility are not
+    verified in this workspace.
+
+## Configuration and secrets
+
+Copy `.env.production.example` to an ignored `.env.production` (or supply values
+via your host secrets manager). Never commit real secrets, `.env*` files, or
+private keys.
+
+- **Required in production**: `ENCRYPP_ENV=production`, `MCP_ALLOWED_HOST`,
+  `MCP_RESOURCE_URL`, `MCP_AUTH_MODE=supabase`, `SUPABASE_PROJECT_URL`,
+  `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_AUDIENCE=authenticated`, and host paths
+  for `*_HOST_FILE` secrets (`DB_POSTGRES_PASSWORD_HOST_FILE`,
+  `DB_API_PASSWORD_HOST_FILE`, `DB_ADMIN_PASSWORD_HOST_FILE`,
+  `GITHUB_APP_*_HOST_FILE`, `GITHUB_TOKEN_ENCRYPTION_KEY_HOST_FILE`,
+  `METRICS_TOKEN_HOST_FILE`).
+- **Optional**: `MCP_DESKTOP_CLIENT_IDS`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`,
+  `GITHUB_APP_CALLBACK_URL`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM`.
+- **Fail-closed flags (default `false`)**: `GITHUB_FETCH_ENABLED`,
+  `GITHUB_EGRESS_FIREWALL_VERIFIED`, `GAP_FINDER_ENABLED`, `BILLING_ENABLED`.
+  Production startup rejects `MCP_AUTH_MODE=invite_key`.
+
+## Production deployment entry point
+
+1. Build and lock the Linux analyzer binary from the scanner source:
+   ```powershell
+   ..\.venv\Scripts\python.exe scripts\get-scanner.py
+   ```
+   This writes `services/analyzer/bin/scanner` and `scanner.lock`, which are
+   verified by SHA-256 during the `analyzer` Docker image build.
+2. Validate and start the production stack from `mcp/`:
+   ```sh
+   docker compose -f compose.production.yml --env-file .env.production up -d --build
+   ```
+
+## Tests
+
+Run the unit and integration test suite from `mcp/` using the root `.venv`:
+```powershell
+..\.venv\Scripts\python.exe -m pytest tests -q
+```

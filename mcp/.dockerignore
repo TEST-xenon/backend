@@ -1,0 +1,11 @@
+secrets
+**/secrets
+samples
+**/samples
+.env
+**/.env
+.docker-local
+auth-ui/node_modules
+auth-ui/dist
+**/__pycache__
+**/tests

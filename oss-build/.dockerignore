@@ -1,0 +1,13 @@
+.venv
+**/__pycache__
+**/*.egg-info
+secrets
+state
+.env
+**/tests
+
+# nested folders too
+**/secrets
+**/samples
+**/.env
+mcp/

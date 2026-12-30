@@ -1,0 +1,13 @@
+[project]
+name = "encrypp-signer"
+version = "0.1.0"
+description = "Holds the primary signing key. Signs only what an approved release grant allows, and alerts on every signature."
+requires-python = ">=3.12"
+dependencies = ["encrypp-common", "fastapi>=0.115", "uvicorn>=0.30", "cryptography>=43"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

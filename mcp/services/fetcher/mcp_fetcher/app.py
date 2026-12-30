@@ -1,0 +1,236 @@
+from pathlib import Path
+from uuid import UUID
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from mcp_fetcher.github_fetch import (
+    DEFAULT_FETCH_TIMEOUT_SECONDS,
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_FILES,
+    FetchSecurityError,
+    build_fetch_commit_argv,
+    build_ls_remote_argv,
+    hardened_git_env,
+    is_allowed_public_ip,
+    is_github_fetch_enabled,
+    redact_token,
+    sanitize_and_verify_checkout,
+    validate_commit_sha,
+    validate_ref,
+)
+
+app = FastAPI(docs_url=None, redoc_url=None)
+WORK = Path(os.environ.get("WORK_ROOT", "/work"))
+SAMPLES = Path(os.environ.get("SAMPLE_ROOT", "/samples"))
+
+
+class CopyRequest(BaseModel):
+    job_id: UUID
+    sample: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,39}$")
+
+
+class GitHubFetchRequest(BaseModel):
+    job_id: UUID
+    owner: str = Field(min_length=1, max_length=39)
+    repo: str = Field(min_length=1, max_length=100)
+    commit_sha: str | None = Field(default=None, min_length=40, max_length=40)
+    ref: str | None = Field(default=None, min_length=1, max_length=200)
+    token: str | None = Field(default=None, max_length=256)
+    max_files: int = Field(default=DEFAULT_MAX_FILES, ge=1, le=DEFAULT_MAX_FILES)
+    max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=1, le=DEFAULT_MAX_BYTES)
+    timeout_seconds: int = Field(default=DEFAULT_FETCH_TIMEOUT_SECONDS, ge=5, le=300)
+
+
+def _verify_github_dns_public() -> None:
+    """Resolve github.com and require every returned IP to be globally routable public."""
+    try:
+        infos = socket.getaddrinfo("github.com", 443, type=socket.SOCK_STREAM)
+    except OSError:
+        raise FetchSecurityError("dns_failed", "Could not resolve github.com.") from None
+    if not infos:
+        raise FetchSecurityError("dns_failed", "github.com resolved to no addresses.")
+    for info in infos:
+        ip = info[4][0]
+        if not is_allowed_public_ip(ip):
+            raise FetchSecurityError("ssrf_blocked", "Resolved address is not an allowed public IP.")
+
+
+def _run_git_with_optional_token(
+    argv: list[str],
+    *,
+    timeout_seconds: int,
+    tmp_dir: Path,
+    token: str | None,
+) -> subprocess.CompletedProcess[str]:
+    env = hardened_git_env(tmp_dir)
+    if token:
+        # Provide credentials via a transient, non-logged askpass script (never in URL/argv).
+        askpass = tmp_dir / "askpass.sh"
+        askpass.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  *Username*) printf '%s\\n' 'x-access-token' ;;\n"
+            "  *) printf '%s\\n' \"$ENCRYP_GH_TOKEN\" ;;\n"
+            "esac\n",
+            encoding="ascii",
+        )
+        os.chmod(askpass, 0o700)
+        env["GIT_ASKPASS"] = str(askpass)
+        env["ENCRYP_GH_TOKEN"] = token
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+        env=env,
+    )
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, object]:
+    return {"status": "ok", "github_fetch_enabled": is_github_fetch_enabled()}
+
+
+@app.get("/samples")
+def samples() -> dict[str, list[str]]:
+    return {"samples": sorted(p.name for p in SAMPLES.iterdir() if p.is_dir() and not p.is_symlink())}
+
+
+@app.post("/copy-sample")
+def copy_sample(req: CopyRequest) -> dict[str, str]:
+    source = SAMPLES / req.sample
+    if not source.is_dir() or source.is_symlink():
+        raise HTTPException(404, "sample_not_found")
+    root = WORK.resolve()
+    destination = WORK / str(req.job_id) / "src"
+    if destination.exists() or destination.parent.is_symlink():
+        raise HTTPException(409, "job_exists")
+    destination.parent.mkdir(mode=0o700)
+    try:
+        destination.resolve().relative_to(root)
+    except ValueError:
+        shutil.rmtree(destination.parent, ignore_errors=True)
+        raise HTTPException(400, "path_escape") from None
+
+    def reject_links(folder: str, names: list[str]) -> list[str]:
+        return [name for name in names if (Path(folder) / name).is_symlink()]
+
+    try:
+        shutil.copytree(source, destination, ignore=reject_links)
+    except Exception:
+        shutil.rmtree(destination.parent, ignore_errors=True)
+        raise HTTPException(500, "copy_failed") from None
+    return {"status": "copied"}
+
+
+@app.post("/fetch-github")
+def fetch_github(req: GitHubFetchRequest) -> dict[str, object]:
+    """Restricted exact-commit GitHub fetch endpoint.
+
+    Strictly disabled unless ``GITHUB_FETCH_ENABLED=true`` is set after host
+    isolation and egress firewall controls are verified.
+    """
+    if not is_github_fetch_enabled():
+        raise HTTPException(403, "github_fetch_disabled")
+
+    if req.commit_sha is not None and req.ref is not None:
+        raise HTTPException(422, "specify_commit_or_ref_not_both")
+
+    root = WORK.resolve()
+    job_dir = WORK / str(req.job_id)
+    destination = job_dir / "src"
+    if destination.exists() or job_dir.is_symlink():
+        raise HTTPException(409, "job_exists")
+
+    try:
+        _verify_github_dns_public()
+        if req.commit_sha is not None:
+            resolved_sha = validate_commit_sha(req.commit_sha)
+        else:
+            target_ref = validate_ref(req.ref) if req.ref else "HEAD"
+            ls_argv = build_ls_remote_argv(owner=req.owner, repo=req.repo, ref=target_ref)
+            with tempfile.TemporaryDirectory() as tmp:
+                ls_res = _run_git_with_optional_token(
+                    ls_argv,
+                    timeout_seconds=min(30, req.timeout_seconds),
+                    tmp_dir=Path(tmp),
+                    token=req.token,
+                )
+            if ls_res.returncode != 0 or not ls_res.stdout.strip():
+                raise FetchSecurityError("ref_resolution_failed", redact_token("Could not resolve GitHub ref.", req.token))
+            first_line = ls_res.stdout.splitlines()[0].strip()
+            candidate_sha = first_line.split("\t", 1)[0].strip()
+            resolved_sha = validate_commit_sha(candidate_sha)
+
+        job_dir.mkdir(mode=0o700)
+        destination.mkdir(mode=0o700)
+        destination.resolve().relative_to(root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_res = _run_git_with_optional_token(
+                ["git", "init", "-q", str(destination)],
+                timeout_seconds=15,
+                tmp_dir=tmp_path,
+                token=None,
+            )
+            if init_res.returncode != 0:
+                raise FetchSecurityError("git_init_failed", "Could not initialize isolated checkout.")
+            fetch_argv = build_fetch_commit_argv(
+                owner=req.owner,
+                repo=req.repo,
+                commit_sha=resolved_sha,
+                dest_dir=destination,
+            )
+            fetch_res = _run_git_with_optional_token(
+                fetch_argv,
+                timeout_seconds=req.timeout_seconds,
+                tmp_dir=tmp_path,
+                token=req.token,
+            )
+            if fetch_res.returncode != 0:
+                raise FetchSecurityError("fetch_failed", redact_token("GitHub fetch failed.", req.token))
+            checkout_res = _run_git_with_optional_token(
+                ["git", "-C", str(destination), "checkout", "--detach", "--force", resolved_sha],
+                timeout_seconds=30,
+                tmp_dir=tmp_path,
+                token=None,
+            )
+            if checkout_res.returncode != 0:
+                raise FetchSecurityError("checkout_failed", "Could not check out requested commit.")
+
+        files_seen, bytes_seen = sanitize_and_verify_checkout(
+            destination,
+            max_files=req.max_files,
+            max_bytes=req.max_bytes,
+        )
+        return {
+            "status": "fetched",
+            "commit": resolved_sha,
+            "files": files_seen,
+            "bytes": bytes_seen,
+        }
+    except FetchSecurityError as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        status_map = {
+            "invalid_input": 422,
+            "invalid_commit": 422,
+            "invalid_ref": 422,
+            "repository_too_large": 413,
+            "ssrf_blocked": 403,
+            "path_escape": 400,
+        }
+        raise HTTPException(status_map.get(exc.code, 502), exc.code) from None
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(504, "fetch_timed_out") from None
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(500, "fetch_failed") from None

@@ -1,0 +1,139 @@
+name: encrypp-mcp-dev
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=256m,noexec,nosuid"]
+  pids_limit: 100
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+x-http-health: &http-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
+services:
+  db:
+    <<: *service
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    read_only: false
+    user: "0:0"
+    cap_drop: []
+    environment:
+      POSTGRES_DB: mcp
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_postgres_password
+    secrets: [db_postgres_password, db_api_password, db_admin_password, local_invite]
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ../mcp/db/init/01-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+      - ../mcp/db/init/10-schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+      - ../mcp/db/init/20-functions.sql:/docker-entrypoint-initdb.d/20-functions.sql:ro
+      - ../mcp/db/init/30-grants.sql:/docker-entrypoint-initdb.d/30-grants.sql:ro
+      - ./db/init/40-local-invite.sh:/docker-entrypoint-initdb.d/40-local-invite.sh:ro
+    networks: [data]
+    cpus: 0.5
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mcp"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    <<: *service
+    build: {context: ../mcp, dockerfile: services/api/Dockerfile}
+    command: ["uvicorn", "mcp_api.app:app", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      ENCRYPP_ENV: ${ENCRYPP_ENV:-local}
+      DB_HOST: db
+      DB_NAME: mcp
+      DB_USER: api_app
+      FETCHER_URL: http://fetcher:8080
+      ANALYZER_URL: http://analyzer:8080
+      WORK_ROOT: /work
+      MCP_ALLOWED_HOST: ${MCP_ALLOWED_HOST:-127.0.0.1:8090}
+      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-invite_key}
+      GITHUB_FETCH_ENABLED: ${GITHUB_FETCH_ENABLED:-false}
+      GAP_FINDER_ENABLED: ${GAP_FINDER_ENABLED:-false}
+      BILLING_ENABLED: ${BILLING_ENABLED:-false}
+      WORKER_COUNT: "1"
+    secrets: [db_api_password]
+    volumes: ["checkout:/work"]
+    depends_on: {db: {condition: service_healthy}, fetcher: {condition: service_healthy}, analyzer: {condition: service_healthy}}
+    networks: [edge, data, fetchnet, scannet]
+    healthcheck: *http-health
+    cpus: 0.5
+    mem_limit: 512m
+
+  fetcher:
+    <<: *service
+    build: {context: ../mcp, dockerfile: services/fetcher/Dockerfile}
+    command: ["uvicorn", "mcp_fetcher.app:app", "--host", "0.0.0.0", "--port", "8080"]
+    environment: {WORK_ROOT: /work, SAMPLE_ROOT: /samples, GITHUB_FETCH_ENABLED: "false"}
+    volumes: ["checkout:/work", "./samples:/samples:ro"]
+    networks: [fetchnet]
+    healthcheck: *http-health
+    cpus: 0.5
+    mem_limit: 1536m
+    pids_limit: 50
+
+  analyzer:
+    <<: *service
+    build: {context: ../mcp, dockerfile: services/analyzer/Dockerfile}
+    command: ["uvicorn", "mcp_analyzer.app:app", "--host", "0.0.0.0", "--port", "8080"]
+    environment: {WORK_ROOT: /work, SCANNER: /app/scanner}
+    volumes: ["checkout:/work:ro"]
+    networks: [scannet]
+    healthcheck: *http-health
+    cpus: 1.0
+    mem_limit: 2g
+
+  admin:
+    <<: *service
+    profiles: [admin]
+    build: {context: ../mcp, dockerfile: services/api/Dockerfile}
+    command: ["python", "/app/admin.py"]
+    environment: {DB_HOST: db, DB_NAME: mcp, DB_USER: admin_app}
+    secrets: [db_admin_password]
+    depends_on: {db: {condition: service_healthy}}
+    networks: [data]
+    cpus: 0.25
+    mem_limit: 128m
+
+  local-proxy:
+    image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+    command: ["python", "/app/proxy.py"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 50
+    mem_limit: 128m
+    cpus: 0.25
+    volumes: ["./scripts/local-proxy.py:/app/proxy.py:ro"]
+    networks: [edge, local_out]
+    ports: ["127.0.0.1:8090:8080"]
+
+networks:
+  edge: {internal: true}
+  data: {internal: true}
+  fetchnet: {internal: true}
+  scannet: {internal: true}
+  local_out: {}
+
+volumes:
+  dbdata:
+  checkout:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1g,mode=1777"}
+
+secrets:
+  db_postgres_password: {file: ./secrets/db_postgres_password}
+  db_api_password: {file: ./secrets/db_api_password}
+  db_admin_password: {file: ./secrets/db_admin_password}
+  local_invite: {file: ./secrets/local_invite}

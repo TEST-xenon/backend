@@ -1,0 +1,29 @@
+# Test environment override for oss-build:
+#   docker compose -f docker-compose.yml -f compose.test.yml --env-file .env.test up -d
+#
+# All test destination variables are required (fail-closed) so a missing test
+# setting can never fall back to production repositories, Pages projects, or URLs.
+name: encrypp-backend-test
+
+services:
+  builder:
+    environment:
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:?set PUBLISH_BASE_URL in .env.test (e.g. https://encrypp-test.pages.dev)}
+      PUBLISH_REHEARSAL: "1"
+
+  publisher:
+    environment:
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:?set PUBLISH_BASE_URL in .env.test (e.g. https://encrypp-test.pages.dev)}
+      PUBLISH_PROJECT: ${PUBLISH_PROJECT:?set PUBLISH_PROJECT in .env.test (e.g. encrypp-test)}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID in .env.test}
+      PUBLIC_REPO_URL: ${PUBLIC_REPO_URL:?set PUBLIC_REPO_URL in .env.test (e.g. git@github.com:TEST-xenon/encrypp-scanner-public.git)}
+      PUBLIC_GIT_NAME: ${PUBLIC_GIT_NAME:-Encrypp Test Release}
+      PUBLIC_GIT_EMAIL: ${PUBLIC_GIT_EMAIL:?set PUBLIC_GIT_EMAIL in .env.test}
+      PUBLISH_REHEARSAL: "1"
+      PUBLISH_EXTRA_KEYS: ${PUBLISH_EXTRA_KEYS:?set PUBLISH_EXTRA_KEYS to the throwaway test public key hex}
+
+  oss-build:
+    environment:
+      GITHUB_REPO: ${GITHUB_REPO:?set GITHUB_REPO in .env.test (e.g. TEST-xenon/encrypp-scanner-private)}
+      LIVE_VERSION_URL: ${LIVE_VERSION_URL:?set LIVE_VERSION_URL in .env.test (e.g. https://encrypp-test.pages.dev/VERSION)}
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:?set PUBLISH_BASE_URL in .env.test (e.g. https://encrypp-test.pages.dev)}

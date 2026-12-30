@@ -1,0 +1,48 @@
+#!/bin/sh
+# Prepares the rehearsal inputs (Git Bash, Docker running). Touches nothing real; the scanner repo is only read.
+#   $1 = scanner repository folder (default D:/Encryp/Encryp)    $2 = scratch folder (default D:/Encryp/_rehearsal_tmp)
+set -eu
+export MSYS_NO_PATHCONV=1
+REAL="${1:-D:/Encryp/Encryp}"; T="${2:-D:/Encryp/_rehearsal_tmp}"; HERE="$(cd "$(dirname "$0")" && pwd)"
+rm -rf "$T"; mkdir -p "$T" "$HERE/secrets"
+# 1. a copy of the scanner at its current state (uncommitted work included, committed only in the copy), tagged v0.9.0
+git clone -q "$REAL" "$T/co"
+git -C "$REAL" status --porcelain | cut -c4- | while read -r f; do
+  if [ -e "$REAL/$f" ]; then
+    mkdir -p "$T/co/$(dirname "$f")"; cp -r "$REAL/$f" "$T/co/$f"
+  else
+    rm -rf "$T/co/$f"
+  fi
+done
+git -C "$T/co" add -A
+git -C "$T/co" -c user.name=Rehearsal -c user.email=r@example.test -c commit.gpgsign=false commit -q --allow-empty -m "Rehearsal commit"
+COMMIT=$(git -C "$T/co" rev-parse HEAD)
+git clone -q --bare "$T/co" "$T/remote.git"
+git -C "$T/remote.git" -c user.name=Rehearsal -c user.email=r@example.test -c tag.gpgsign=false tag -a v0.9.0 -m "Rehearsal release" "$COMMIT"
+TAGOBJ=$(git -C "$T/remote.git" rev-parse refs/tags/v0.9.0)
+# 2. throwaway signing key and the other rehearsal secrets
+SEED=$(python -c "import secrets;print(secrets.token_hex(32))")
+printf '%s\n' "$SEED" > "$HERE/secrets/signing_primary"
+printf 'rehearsal-dummy-token\n' > "$HERE/secrets/github_token"; : > "$HERE/secrets/cloudflare_api_token"; : > "$HERE/secrets/public_repo_key"
+PUB=$(python -c "
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K
+from cryptography.hazmat.primitives import serialization as s
+print(K.from_private_bytes(bytes.fromhex('$SEED')).public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw).hex())")
+printf 'R_COMMIT=%s\nR_TAGOBJ=%s\nR_PUB=%s\n' "$COMMIT" "$TAGOBJ" "$PUB" > "$HERE/.env.rehearsal"
+# 2b. the stand-in site starts as a copy of what is public now (release.json, VERSION, signed data), read-only
+python -c "
+import httpx
+from pathlib import Path
+from builder.seed import seed_site
+live = Path('$T/live')
+seed_site('https://oss.encrypp.com', live)
+(live / 'VERSION').write_bytes(httpx.get('https://oss.encrypp.com/VERSION', timeout=30).content)
+"
+# 3. volumes: the git remote, the stand-in site (the live copy), the public repository, the publisher's live copy
+P="${REHEARSAL_PROJECT:-encrypp-backend}"
+for v in remote pages publicrepo publishstate buildwork; do docker volume create "${P}_$v" >/dev/null; done
+docker run --rm -v "${P}_remote:/r" -v "$T/remote.git:/src:ro" --entrypoint sh alpine/git -c "cp -a /src/. /r/ && chown -R 10001 /r"
+docker run --rm -v "${P}_pages:/r" -v "$T/live:/src:ro" --entrypoint sh alpine/git -c "cp -a /src/. /r/ && chown -R 10001 /r"
+docker run --rm -v "${P}_publishstate:/r" -v "$T/live:/src:ro" --entrypoint sh alpine/git -c "mkdir -p /r/publish-state/site /r/publish-state/releases/20260101-000000-adopted && cp -a /src/. /r/publish-state/site/ && cp -a /src/. /r/publish-state/releases/20260101-000000-adopted/ && chown -R 10001 /r"
+docker run --rm -v "${P}_publicrepo:/r" --entrypoint sh alpine/git -c "git init -q --bare /r && chown -R 10001 /r"
+echo "prepared: commit ${COMMIT%${COMMIT#????????????}}"

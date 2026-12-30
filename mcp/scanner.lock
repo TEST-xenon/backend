@@ -1,0 +1,9 @@
+{
+  "source_commit": "4f836a4d24ed5d691e9d80c6ab5f304eb2f0c757",
+  "architecture": "linux/amd64",
+  "sha256": "8ead96ec7281007440ae2705c51da5ae6cd9b85251ff858aa9159d339d2da2ff",
+  "build_tags": [
+    "gotreesitter_no_copyleft"
+  ],
+  "cgo": false
+}

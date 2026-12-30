@@ -1,0 +1,140 @@
+# The whole backend as one stack: `docker compose up -d`.
+# Networks: `internal` has no route to the internet (database, services talking to each other);
+#           `egress` lets a service call GitHub/Discord; `edge` is the only way in (the gateway, via the Cloudflare Tunnel).
+name: encrypp-backend
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp"]
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+services:
+  postgres:
+    <<: *service
+    read_only: false                      # the database writes its own files
+    image: postgres:16-alpine
+    cap_drop: []
+    environment:
+      POSTGRES_DB: encrypp
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, db_gateway_password, db_build_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    networks: [internal]
+    cpus: 1.0
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d encrypp"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  notifier:
+    <<: *service
+    build: {context: ., args: {SERVICE: notifier}}
+    command: ["uvicorn", "--factory", "notifier.app:main", "--host", "0.0.0.0", "--port", "8080"]
+    secrets: [discord_releases_webhook, discord_alerts_webhook]
+    networks: [internal, egress]
+    cpus: 0.25
+    mem_limit: 128m
+
+  gateway:
+    <<: *service
+    build: {context: ., args: {SERVICE: gateway}}
+    command: ["uvicorn", "--factory", "gateway.app:main", "--host", "0.0.0.0", "--port", "8080"]
+    environment: {NOTIFIER_URL: "http://notifier:8080"}
+    secrets: [github_webhook_secret, db_gateway_password]
+    ports: ["127.0.0.1:8080:8080"]        # only this machine; the Cloudflare Tunnel connects here
+    depends_on: {postgres: {condition: service_healthy}}
+    networks: [internal, edge]
+    cpus: 0.5
+    mem_limit: 256m
+
+  builder:                                 # runs the scanner's checks and build: NO secrets, no database
+    <<: *service
+    build: {context: ., dockerfile: services/builder/Dockerfile}
+    command: ["uvicorn", "--factory", "builder.app:main", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:-https://oss.encrypp.com}
+    volumes: ["buildwork:/work:ro", "buildstate:/state"]
+    networks: [internal, egress]
+    cpus: 2.0
+    mem_limit: 4g                          # the heavy one: builds must not starve the gateway
+
+  signer:                                  # the ONLY container that holds the signing key; no internet
+    <<: *service
+    build: {context: ., dockerfile: services/signer/Dockerfile}
+    command: ["uvicorn", "--factory", "signer.app:main", "--host", "0.0.0.0", "--port", "8080"]
+    environment: {NOTIFIER_URL: "http://notifier:8080"}
+    secrets: [signing_primary, signer_admin_secret]
+    networks: [internal]
+    cpus: 0.25
+    mem_limit: 128m
+
+  publisher:                               # real release + export: deploy token and public-repo key, no signing key
+    <<: *service
+    build: {context: ., dockerfile: services/publisher/Dockerfile}
+    command: ["uvicorn", "--factory", "publisher.app:main", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:-https://oss.encrypp.com}
+      PUBLISH_PROJECT: ${PUBLISH_PROJECT:?set PUBLISH_PROJECT in .env (the Cloudflare Pages project)}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      SIGNER_URL: http://signer:8080
+      PUBLIC_REPO_URL: ${PUBLIC_REPO_URL:-}
+      PUBLIC_GIT_NAME: ${PUBLIC_GIT_NAME:-Encrypp Release}
+      PUBLIC_GIT_EMAIL: ${PUBLIC_GIT_EMAIL:-}
+    secrets: [cloudflare_api_token, public_repo_key]
+    volumes: ["buildwork:/work:ro", "publishstate:/state"]
+    depends_on: [signer]
+    networks: [internal, egress]
+    cpus: 2.0
+    mem_limit: 4g
+
+  oss-build:
+    <<: *service
+    build: {context: ., args: {SERVICE: oss-build}}
+    command: ["python", "-m", "oss_build.worker"]
+    environment:
+      NOTIFIER_URL: http://notifier:8080
+      GITHUB_REPO: ${GITHUB_REPO:?set GITHUB_REPO in .env}
+      LIVE_VERSION_URL: ${LIVE_VERSION_URL:-https://oss.encrypp.com/VERSION}
+      WORK_DIR: /work
+      BUILDER_URL: http://builder:8080
+      SIGNER_URL: http://signer:8080
+      PUBLISHER_URL: http://publisher:8080
+      PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:-https://oss.encrypp.com}
+    secrets: [github_token, db_build_password, signer_admin_secret]
+    volumes: ["buildwork:/work"]
+    depends_on: {postgres: {condition: service_healthy}, builder: {condition: service_started}, publisher: {condition: service_started}, signer: {condition: service_started}}
+    networks: [internal, egress]
+    cpus: 0.5
+    mem_limit: 256m
+
+networks:
+  internal: {internal: true}
+  egress: {}
+  edge: {}
+
+volumes:
+  pgdata:
+  buildwork:
+  buildstate:
+  publishstate:
+
+secrets:
+  postgres_password: {file: ./secrets/postgres_password}
+  db_gateway_password: {file: ./secrets/db_gateway_password}
+  db_build_password: {file: ./secrets/db_build_password}
+  github_webhook_secret: {file: ./secrets/github_webhook_secret}
+  github_token: {file: ./secrets/github_token}
+  discord_releases_webhook: {file: ./secrets/discord_releases_webhook}
+  discord_alerts_webhook: {file: ./secrets/discord_alerts_webhook}
+  signing_primary: {file: ./secrets/signing_primary}
+  signer_admin_secret: {file: ./secrets/signer_admin_secret}
+  cloudflare_api_token: {file: ./secrets/cloudflare_api_token}
+  public_repo_key: {file: ./secrets/public_repo_key}

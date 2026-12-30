@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.env
+secrets/
+state/
+*.pem
+*.egg-info/
+.pytest_cache/
+rehearsal/secrets/
+rehearsal/.env.rehearsal
+# MCP lives in its own repository at mcp/.

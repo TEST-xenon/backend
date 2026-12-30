@@ -1,0 +1,171 @@
+# Production deployment template for hosted Encrypp MCP.
+#
+# CRITICAL TRUST BOUNDARY:
+#   Deploy this stack on a SEPARATE host/VM from the release signer service.
+#   Never share networks, volumes, credentials, or Docker sockets with release
+#   signing infrastructure.
+#
+# GITHUB_FETCH_ENABLED stays "false" by default until host-level outbound egress
+# firewall rules restricting `fetcher` to verified GitHub IP ranges (and blocking
+# RFC1918, loopback, link-local, and cloud metadata 169.254.169.254) are proven.
+
+name: encrypp-mcp-prod
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=256m,noexec,nosuid"]
+  pids_limit: 128
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
+
+services:
+  db:
+    <<: *hardened
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    read_only: false
+    user: "0:0"
+    cap_drop: []
+    environment:
+      POSTGRES_DB: mcp
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_postgres_password
+    secrets: [db_postgres_password, db_api_password, db_admin_password]
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    networks: [data]
+    cpus: 1.0
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mcp"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  api:
+    <<: *hardened
+    build: {context: ., dockerfile: services/api/Dockerfile}
+    command: ["uvicorn", "mcp_api.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+    environment:
+      ENCRYPP_ENV: production
+      DB_HOST: db
+      DB_NAME: mcp
+      DB_USER: api_app
+      FETCHER_URL: http://fetcher:8080
+      ANALYZER_URL: http://analyzer:8080
+      WORK_ROOT: /work
+      MCP_ALLOWED_HOST: ${MCP_ALLOWED_HOST:?set MCP_ALLOWED_HOST}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:?set MCP_RESOURCE_URL}
+      MCP_AUTH_MODE: supabase
+      SUPABASE_PROJECT_URL: ${SUPABASE_PROJECT_URL:?set SUPABASE_PROJECT_URL}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:?set SUPABASE_PUBLISHABLE_KEY}
+      SUPABASE_AUDIENCE: authenticated
+      MCP_DESKTOP_CLIENT_IDS: ${MCP_DESKTOP_CLIENT_IDS:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
+      GITHUB_APP_CALLBACK_URL: ${GITHUB_APP_CALLBACK_URL:-}
+      GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+      GITHUB_APP_CLIENT_SECRET_FILE: /run/secrets/github_app_client_secret
+      GITHUB_APP_WEBHOOK_SECRET_FILE: /run/secrets/github_app_webhook_secret
+      GITHUB_TOKEN_ENCRYPTION_KEY_FILE: /run/secrets/github_token_encryption_key
+      GITHUB_FETCH_ENABLED: ${GITHUB_FETCH_ENABLED:-false}
+      GITHUB_EGRESS_FIREWALL_VERIFIED: ${GITHUB_EGRESS_FIREWALL_VERIFIED:-false}
+      BILLING_ENABLED: ${BILLING_ENABLED:-false}
+      STRIPE_SECRET_KEY_FILE: /run/secrets/stripe_secret_key
+      STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/stripe_webhook_secret
+      GAP_FINDER_ENABLED: ${GAP_FINDER_ENABLED:-false}
+      METRICS_TOKEN_FILE: /run/secrets/metrics_token
+      WORKER_COUNT: "2"
+      MAX_PER_ACCOUNT_ACTIVE: "1"
+      MAX_TOTAL_PENDING: "50"
+    secrets:
+      - db_api_password
+      - github_app_private_key
+      - github_app_client_secret
+      - github_app_webhook_secret
+      - github_token_encryption_key
+      - stripe_secret_key
+      - stripe_webhook_secret
+      - metrics_token
+    volumes:
+      - checkout:/work
+    depends_on:
+      db: {condition: service_healthy}
+      fetcher: {condition: service_healthy}
+      analyzer: {condition: service_healthy}
+    networks: [edge, data, fetchnet, scannet]
+    cpus: 1.0
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  fetcher:
+    <<: *hardened
+    build: {context: ., dockerfile: services/fetcher/Dockerfile.hosted}
+    command: ["uvicorn", "mcp_fetcher.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+    environment:
+      WORK_ROOT: /work
+      GITHUB_FETCH_ENABLED: ${GITHUB_FETCH_ENABLED:-false}
+    volumes:
+      - checkout:/work
+    networks: [fetchnet, github_egress]
+    cpus: 1.0
+    mem_limit: 2g
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  analyzer:
+    <<: *hardened
+    build: {context: ., dockerfile: services/analyzer/Dockerfile}
+    command: ["uvicorn", "mcp_analyzer.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+    environment:
+      WORK_ROOT: /work
+      SCANNER: /app/scanner
+      GAP_FINDER_RULES_DIR: /run/rules
+    volumes:
+      - checkout:/work:ro
+      - ${GAP_FINDER_RULES_HOST_DIR:-./empty-rules}:/run/rules:ro
+    networks: [scannet]
+    cpus: 2.0
+    mem_limit: 4g
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+networks:
+  edge: {internal: true}
+  data: {internal: true}
+  fetchnet: {internal: true}
+  scannet: {internal: true}
+  github_egress: {}
+
+volumes:
+  dbdata:
+  checkout:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=2g,mode=1777"}
+
+secrets:
+  db_postgres_password: {file: "${DB_POSTGRES_PASSWORD_HOST_FILE:-/etc/encrypp/secrets/db_postgres_password}"}
+  db_api_password: {file: "${DB_API_PASSWORD_HOST_FILE:-/etc/encrypp/secrets/db_api_password}"}
+  db_admin_password: {file: "${DB_ADMIN_PASSWORD_HOST_FILE:-/etc/encrypp/secrets/db_admin_password}"}
+  github_app_private_key: {file: "${GITHUB_APP_PRIVATE_KEY_HOST_FILE:-/etc/encrypp/secrets/github_app_private_key}"}
+  github_app_client_secret: {file: "${GITHUB_APP_CLIENT_SECRET_HOST_FILE:-/etc/encrypp/secrets/github_app_client_secret}"}
+  github_app_webhook_secret: {file: "${GITHUB_APP_WEBHOOK_SECRET_HOST_FILE:-/etc/encrypp/secrets/github_app_webhook_secret}"}
+  github_token_encryption_key: {file: "${GITHUB_TOKEN_ENCRYPTION_KEY_HOST_FILE:-/etc/encrypp/secrets/github_token_encryption_key}"}
+  stripe_secret_key: {file: "${STRIPE_SECRET_KEY_HOST_FILE:-./.billing-disabled-secret}"}
+  stripe_webhook_secret: {file: "${STRIPE_WEBHOOK_SECRET_HOST_FILE:-./.billing-disabled-secret}"}
+  metrics_token: {file: "${METRICS_TOKEN_HOST_FILE:-/etc/encrypp/secrets/metrics_token}"}

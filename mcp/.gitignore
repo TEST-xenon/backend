@@ -1,0 +1,15 @@
+secrets/
+samples/
+.env
+.env.*
+!.env.production.example
+*.pem
+*.key
+services/analyzer/bin/
+.docker-local/
+auth-ui/node_modules/
+auth-ui/dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.pytest-tmp*/

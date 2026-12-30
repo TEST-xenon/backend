@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Connect an AI client · Encrypp</title>
+</head>
+<body>
+  <main>
+    <h1>Connect an AI client to Encrypp</h1>
+    <p id="status" role="status" aria-live="polite">Loading…</p>
+    <section id="login" hidden>
+      <p>Sign in to continue.</p>
+      <button id="github" type="button">Continue with GitHub</button>
+      <button id="google" type="button">Continue with Google</button>
+    </section>
+    <section id="consent" hidden>
+      <p><strong id="client"></strong> is requesting access to your Encrypp account.</p>
+      <p>It can look up cryptographic data, request scans, and read results for your account. GitHub repository scans require separate repository authorization.</p>
+      <p>OAuth identity scopes requested: <span id="scopes"></span></p>
+      <p>Return address: <code id="redirect"></code></p>
+      <button id="approve" type="button">Allow access</button>
+      <button id="deny" type="button">Deny</button>
+    </section>
+  </main>
+  <script type="module" src="/src.js"></script>
+</body>
+</html>

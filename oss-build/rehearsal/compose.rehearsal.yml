@@ -1,0 +1,54 @@
+# REHEARSAL ONLY: the whole release chain with stand-ins, so nothing real is touched.
+#   GitHub API    -> fakegithub (answers about one tag)       git remote  -> a local bare repository
+#   Cloudflare    -> a folder served by `pages`               public repo -> a local bare repository
+#   signing key   -> a throwaway key made by prepare.sh        Discord     -> not set (messages are only logged)
+# Never use this file on the real server: it turns on the scanner's rehearsal mode (throwaway keys are accepted).
+#   docker compose -f docker-compose.yml -f rehearsal/compose.rehearsal.yml --env-file .env --env-file rehearsal/.env.rehearsal up -d --build
+services:
+  fakegithub:
+    image: python:3.12-slim-bookworm
+    command: ["python", "/app/fakegithub.py"]
+    environment: {TAG: v0.9.0, COMMIT: "${R_COMMIT}", TAGOBJ: "${R_TAGOBJ}", NOTE: Rehearsal release}
+    volumes: ["./rehearsal/fakegithub.py:/app/fakegithub.py:ro"]
+    networks: [internal]
+  pages:
+    image: python:3.12-slim-bookworm
+    command: ["python", "-m", "http.server", "8080", "--directory", "/pages"]
+    volumes: ["pages:/pages:ro"]
+    networks: [internal]
+  builder:
+    environment:
+      PUBLISH_BASE_URL: "https://oss.encrypp.com"      # the dry run builds on the real, public, signed data
+      PUBLISH_FRONTEND_DIR: /frontend
+    volumes: ["../../frontend/oss-download-host/public:/frontend:ro"]
+  publisher:
+    # the scanner's fetcher accepts plain http only for a loopback address, so the stand-in site is served inside this container
+    command: ["sh", "-c", "python -m http.server 8081 --bind 127.0.0.1 --directory /pages & exec uvicorn --factory publisher.app:main --host 0.0.0.0 --port 8080"]
+    environment:
+      PUBLISH_BASE_URL: http://127.0.0.1:8081
+      PUBLISH_FRONTEND_DIR: /frontend
+      PUBLISH_REHEARSAL: "1"
+      PUBLISH_EXTRA_KEYS: "${R_PUB}"
+      PUBLISH_DEPLOYER: dir
+      PUBLISH_DEPLOY_DIR: /pages
+      PUBLIC_REPO_URL: /public.git
+      PUBLIC_GIT_EMAIL: rehearsal@example.test
+    volumes: ["pages:/pages", "publicrepo:/public.git", "../../frontend/oss-download-host/public:/frontend:ro"]
+  oss-build:
+    environment:
+      GITHUB_API_URL: http://fakegithub:8080
+      GIT_REMOTE: /remote.git
+      GIT_ALLOWED_PROTOCOLS: file
+      LIVE_VERSION_URL: http://pages:8080/VERSION
+      PUBLISH_BASE_URL: http://pages:8080
+    volumes: ["remote:/remote.git:ro"]
+    depends_on: [fakegithub, pages]
+volumes:
+  remote:
+  pages:
+  publicrepo:
+secrets:
+  signing_primary: {file: ./rehearsal/secrets/signing_primary}
+  github_token: {file: ./rehearsal/secrets/github_token}
+  cloudflare_api_token: {file: ./rehearsal/secrets/cloudflare_api_token}
+  public_repo_key: {file: ./rehearsal/secrets/public_repo_key}
