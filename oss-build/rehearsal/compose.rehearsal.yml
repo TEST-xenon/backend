@@ -1,10 +1,17 @@
 # REHEARSAL ONLY: the whole release chain with stand-ins, so nothing real is touched.
 #   GitHub API    -> fakegithub (answers about one tag)       git remote  -> a local bare repository
 #   Cloudflare    -> a folder served by `pages`               public repo -> a local bare repository
-#   signing key   -> a throwaway key made by prepare.sh        Discord     -> not set (messages are only logged)
+#   signing key   -> a throwaway key made by prepare.sh        Discord     -> fakediscord (captured in logs)
 # Never use this file on the real server: it turns on the scanner's rehearsal mode (throwaway keys are accepted).
 #   docker compose -f docker-compose.yml -f rehearsal/compose.rehearsal.yml --env-file .env --env-file rehearsal/.env.rehearsal up -d --build
 services:
+  fakediscord:
+    image: python:3.12-slim-bookworm
+    command: ["python", "/app/fakediscord.py"]
+    volumes: ["./rehearsal/fakediscord.py:/app/fakediscord.py:ro"]
+    networks: [internal]
+  notifier:
+    depends_on: [fakediscord]
   fakegithub:
     image: python:3.12-slim-bookworm
     command: ["python", "/app/fakegithub.py"]
@@ -48,6 +55,8 @@ volumes:
   pages:
   publicrepo:
 secrets:
+  discord_releases_webhook: {file: ./rehearsal/secrets/discord_releases_webhook}
+  discord_alerts_webhook: {file: ./rehearsal/secrets/discord_alerts_webhook}
   signing_primary: {file: ./rehearsal/secrets/signing_primary}
   github_token: {file: ./rehearsal/secrets/github_token}
   cloudflare_api_token: {file: ./rehearsal/secrets/cloudflare_api_token}

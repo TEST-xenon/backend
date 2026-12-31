@@ -1,0 +1,40 @@
+# Temporary public test path. A random trycloudflare.com URL changes on restart.
+# The edge gate requires credentials injected only by the test Pages Function.
+services:
+  api:
+    environment:
+      MCP_ALLOWED_HOST: ${MCP_TEST_ORIGIN_HOST:?set quick tunnel hostname}
+      MCP_RESOURCE_URL: https://encrypp-test.pages.dev/api/mcp
+
+  test-edge-gate:
+    image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+    command: ["python", "/app/test-edge-gate.py"]
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 50
+    mem_limit: 128m
+    cpus: 0.25
+    volumes: ["./scripts/test-edge-gate.py:/app/test-edge-gate.py:ro"]
+    secrets: [pages_client_id, pages_client_secret]
+    networks: [edge]
+    depends_on: [api]
+
+  quick-tunnel:
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "--url", "http://test-edge-gate:8080"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [test-edge-gate]
+    networks: [edge, tunnel_out]
+
+networks:
+  tunnel_out: {}
+
+secrets:
+  pages_client_id: {file: ./secrets/pages_client_id}
+  pages_client_secret: {file: ./secrets/pages_client_secret}

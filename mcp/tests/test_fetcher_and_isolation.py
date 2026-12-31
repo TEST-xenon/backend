@@ -4,9 +4,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parents[1]
 FETCHER_DIR = ROOT / "services" / "fetcher"
@@ -36,12 +38,34 @@ from mcp_fetcher.github_fetch import (  # noqa: E402
     redact_token,
     sanitize_and_verify_checkout,
 )
+import mcp_fetcher.app as fetcher_app  # noqa: E402
 
 
 def test_github_fetch_gate_defaults_off() -> None:
     assert is_github_fetch_enabled({}) is False
     assert is_github_fetch_enabled({"GITHUB_FETCH_ENABLED": "false"}) is False
     assert is_github_fetch_enabled({"GITHUB_FETCH_ENABLED": "true"}) is True
+
+
+def test_public_repository_check_uses_anonymous_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetcher_app, "is_github_fetch_enabled", lambda: True)
+    monkeypatch.setattr(fetcher_app, "_verify_github_dns_public", lambda: None)
+    seen = []
+
+    def fake_git(argv, *, timeout_seconds, tmp_dir, token):
+        seen.append((argv, token))
+        return SimpleNamespace(returncode=0, stdout="a" * 40 + "\tHEAD\n")
+
+    monkeypatch.setattr(fetcher_app, "_run_git_with_optional_token", fake_git)
+    req = fetcher_app.PublicRepoRequest(owner="acme", repo="public-repo")
+    assert fetcher_app.check_public(req) == {"public": True}
+    assert seen[0][1] is None
+    assert "https://github.com/acme/public-repo.git" in seen[0][0]
+
+    monkeypatch.setattr(fetcher_app, "_run_git_with_optional_token", lambda *args, **kwargs: SimpleNamespace(returncode=128, stdout=""))
+    with pytest.raises(HTTPException) as exc:
+        fetcher_app.check_public(req)
+    assert exc.value.status_code == 404
 
 
 @pytest.mark.parametrize(

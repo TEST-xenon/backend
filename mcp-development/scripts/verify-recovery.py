@@ -35,7 +35,7 @@ with httpx.Client(timeout=30) as client:
                             "io.modelcontextprotocol/clientCapabilities": {}}}
         for _ in range(10):
             try:
-                response = client.post(base + "/mcp", headers=headers | {"MCP-Name": name},
+                response = client.post(base + "/api/mcp", headers=headers | {"MCP-Name": name},
                                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
                 response.raise_for_status()
                 result = response.json()["result"]

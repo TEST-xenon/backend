@@ -1,4 +1,5 @@
 name: mcp-backend-ci
+
 on:
   pull_request:
   push:
@@ -13,7 +14,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install --no-cache-dir pytest mcp==2.4.1 fastapi==0.169.1 uvicorn==0.58.0 'psycopg[binary]==3.3.11' httpx==0.29.0 PyJWT==2.15.1 cryptography==51.0.1
+          pip install --no-cache-dir pytest mcp==2.4.1 fastapi==0.169.1 uvicorn==0.58.0 'psycopg[binary]==3.3.11' httpx==0.29.0 PyJWT==2.15.1 cryptography==51.0.1 pydantic==2.12.5
       - run: pytest tests -q
       - run: python -c "from mcp_errors import ErrorCode, ERROR_REGISTRY; assert set(ErrorCode) == set(ERROR_REGISTRY)"
-      - run: python -c "import sys; sys.path.insert(0,'services/api'); from mcp_api.config_validation import validate_startup_config; r=validate_startup_config({'ENCRYPP_ENV':'local'}); assert r['ok'], r"
+      - run: python -c "import sys; sys.path.insert(0,'services/api'); from mcp_api.config_validation import validate_startup_config; r=validate_startup_config({'ENCRYPP_ENV':'local'}); assert r['ok'] and not r['research_enabled'], r"

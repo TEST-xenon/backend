@@ -1,6 +1,6 @@
 # Supabase OAuth setup for Encrypp hosted MCP
 
-`https://encrypp.com/mcp` is Encrypp's MCP resource URL. The linked Supabase
+`https://encrypp.com/api/mcp` is Encrypp's hosted MCP protocol endpoint (`https://encrypp.com/mcp` serves the user-facing Connect MCP information page). The linked Supabase
 organization URL is an administration URL, **not** an OAuth issuer or project
 URL. The project must be selected inside the organization before configuration.
 
@@ -19,7 +19,7 @@ The production environment needs:
 
 ```dotenv
 MCP_ALLOWED_HOST=encrypp.com
-MCP_RESOURCE_URL=https://encrypp.com/mcp
+MCP_RESOURCE_URL=https://encrypp.com/api/mcp
 MCP_AUTH_MODE=supabase
 SUPABASE_PROJECT_URL=https://<project-ref>.supabase.co
 SUPABASE_PUBLISHABLE_KEY=sb_publishable_<project-key>
@@ -40,8 +40,10 @@ issuer `https://<project-ref>.supabase.co/auth/v1` and JWKS URL from it.
    `/oauth/consent` and `/auth/callback`. The page shows the requesting client,
    return address, OAuth identity scopes, and Encrypp MCP capabilities. It
    requires explicit Allow or Deny.
-   If `encrypp.com` also serves a website, route `/mcp`, `/oauth/consent`,
-   `/oauth/config`, `/auth/callback`, `/auth-ui/*`, and the MCP discovery URL
+   If `encrypp.com` also serves a website, serve the static Connect MCP page at
+   `/mcp/` and route `/api/mcp`, `/oauth/consent`, `/oauth/config`,
+   `/auth/callback`, `/auth-ui/*`, `/research/*`, and the MCP discovery URLs
+   (`/.well-known/oauth-protected-resource/api/mcp` and fallback `/mcp`)
    to this API through the site's reverse proxy. Keep the same HTTPS origin.
 4. After the consent UI is reachable, enable Dynamic Client Registration if the
    target AI client requires it. This permits clients to register without
@@ -127,8 +129,8 @@ multiple Encrypp accounts.
 
 ## Verification
 
-- `https://encrypp.com/.well-known/oauth-protected-resource/mcp` advertises
-  the Supabase issuer and the Encrypp resource URL.
+- `https://encrypp.com/.well-known/oauth-protected-resource/api/mcp` advertises
+  the Supabase issuer and the Encrypp resource URL (`https://encrypp.com/api/mcp`).
 - `https://<project-ref>.supabase.co/.well-known/oauth-authorization-server/auth/v1`
   provides OAuth discovery.
 - A valid Supabase OAuth access token creates or finds an active account and can

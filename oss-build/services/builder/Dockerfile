@@ -13,6 +13,8 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app
 COPY libs/common /app/libs/common
 COPY services/builder /app/services/builder
+COPY edge /app/edge
+ENV PUBLISH_EDGE_DIR=/app/edge
 RUN pip install ./libs/common ./services/builder && useradd --system --uid 10001 --no-create-home app \
     && mkdir /state /work && chown 10001 /state /work
 USER 10001

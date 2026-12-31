@@ -45,7 +45,9 @@ The publisher runs the tag's code, so a bad dependency there could take the Clou
 ### Known limits (honest)
 
 - A restart in the middle of a release marks it `failed` ("interrupted") instead of running it again, because it may already be live. The daily retry then rejects it ("version not higher") if it is live; check the site and, if needed, run the export by hand.
-- The first real deploy needs the publisher's copy of the live site seeded once: the full folder that is live now (page, archives, data, the demo video, which is not in the repository) copied to `<publishstate>/publish-state/site`.
+- The first real deploy needs the publisher's copy of the live site seeded once: the full folder that is live now (page, archives, data, the demo video, which is not in the repository) copied to `<publishstate>/publish-state/site` (or seeded via `publish adopt -from <folder>`).
+- The retired `deploy/build-server` entrypoint also ran a daily `publish status -notify` check (and `publish status -notify -summary` on Mondays) for expiry warnings and weekly summaries; those scheduled checks are not yet wired into `oss-build`.
+- `builder` and `publisher` set `PUBLISH_EDGE_DIR=/app/edge` (packaged from `backend/oss-build/edge/`), `WRANGLER_HIDE_BANNER=true` during Wrangler uploads, and accept `PUBLISH_FRONTEND_DIR` for `frontend/oss-download-host/public/`.
 - Dry runs need the scanner's rehearsal mode (the only way to accept a throwaway key); the builder treats any warning that mode tolerates as a failure.
 - `publish data` (knowledge data updates) and `publish static` still sign with a key file, not through the signer. Data updates are not part of this chain yet.
 - gitleaks, govulncheck and the race detector run in the scanner's CI, not in this chain.

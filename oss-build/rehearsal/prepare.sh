@@ -14,6 +14,9 @@ git -C "$REAL" status --porcelain | cut -c4- | while read -r f; do
     rm -rf "$T/co/$f"
   fi
 done
+if [ "${REHEARSAL_FIX_EXPORT_PRIVACY:-0}" = "1" ] && [ -f "$T/co/CHANGELOG.md" ]; then
+  python -c "from pathlib import Path; p = Path('$T/co/CHANGELOG.md'); p.write_text(p.read_text(encoding='utf-8').replace(' See \`_workspace/research/CODEX-GAPS-REPORT-2026-12-29.md\` for verified scope and remaining gaps.', ''), encoding='utf-8')"
+fi
 git -C "$T/co" add -A
 git -C "$T/co" -c user.name=Rehearsal -c user.email=r@example.test -c commit.gpgsign=false commit -q --allow-empty -m "Rehearsal commit"
 COMMIT=$(git -C "$T/co" rev-parse HEAD)
@@ -24,6 +27,16 @@ TAGOBJ=$(git -C "$T/remote.git" rev-parse refs/tags/v0.9.0)
 SEED=$(python -c "import secrets;print(secrets.token_hex(32))")
 printf '%s\n' "$SEED" > "$HERE/secrets/signing_primary"
 printf 'rehearsal-dummy-token\n' > "$HERE/secrets/github_token"; : > "$HERE/secrets/cloudflare_api_token"; : > "$HERE/secrets/public_repo_key"
+if [ -n "${REHEARSAL_DISCORD_RELEASES_FILE:-}" ] && [ -s "${REHEARSAL_DISCORD_RELEASES_FILE}" ]; then
+  cp "${REHEARSAL_DISCORD_RELEASES_FILE}" "$HERE/secrets/discord_releases_webhook"
+else
+  printf 'http://fakediscord:8080/releases\n' > "$HERE/secrets/discord_releases_webhook"
+fi
+if [ -n "${REHEARSAL_DISCORD_ALERTS_FILE:-}" ] && [ -s "${REHEARSAL_DISCORD_ALERTS_FILE}" ]; then
+  cp "${REHEARSAL_DISCORD_ALERTS_FILE}" "$HERE/secrets/discord_alerts_webhook"
+else
+  printf 'http://fakediscord:8080/alerts\n' > "$HERE/secrets/discord_alerts_webhook"
+fi
 PUB=$(python -c "
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K
 from cryptography.hazmat.primitives import serialization as s

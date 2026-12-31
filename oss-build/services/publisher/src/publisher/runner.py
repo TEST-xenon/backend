@@ -82,6 +82,8 @@ class Runner:
             e["PUBLISH_WRANGLER_VERSION"] = os.environ["PUBLISH_WRANGLER_VERSION"]
         if os.environ.get("PUBLISH_FRONTEND_DIR"):
             e["PUBLISH_FRONTEND_DIR"] = os.environ["PUBLISH_FRONTEND_DIR"]
+        if os.environ.get("PUBLISH_EDGE_DIR"):
+            e["PUBLISH_EDGE_DIR"] = os.environ["PUBLISH_EDGE_DIR"]
         token = self._secret("cloudflare_api_token")
         if token:
             e["CLOUDFLARE_API_TOKEN"] = token
