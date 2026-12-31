@@ -1,0 +1,77 @@
+name: backend-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-services:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install release test dependencies
+        working-directory: oss-build
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pgserver
+          python -m pip install -e libs/common -e services/builder -e services/publisher
+      - name: Test migrated edge and release integration
+        working-directory: oss-build
+        run: python -m pytest -q tests/test_edge_worker.py services/builder/tests services/publisher/tests
+      - name: Validate production Compose wiring
+        working-directory: oss-build
+        run: docker compose --env-file .env.example config --quiet
+      - name: Check builder image contains edge template
+        working-directory: oss-build
+        run: |
+          docker build -f services/builder/Dockerfile -t encrypp-builder-ci .
+          docker run --rm --entrypoint node encrypp-builder-ci /app/edge/test.mjs
+      - name: Check publisher image contains edge template
+        working-directory: oss-build
+        run: |
+          docker build -f services/publisher/Dockerfile -t encrypp-publisher-ci .
+          docker run --rm --entrypoint node encrypp-publisher-ci /app/edge/test.mjs
+
+  feedback-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install test dependencies
+        working-directory: feedback-worker
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test feedback protocol and privacy limits
+        working-directory: feedback-worker
+        run: |
+          npm test
+          npm run typecheck
+
+  hosted-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install MCP test dependencies
+        working-directory: mcp
+        run: python -m pip install pytest mcp==2.4.1 fastapi==0.169.1 uvicorn==0.58.0 'psycopg[binary]==3.3.11' httpx==0.29.0 PyJWT==2.15.1 cryptography==51.0.1
+      - name: Test hosted MCP
+        working-directory: mcp
+        run: python -m pytest tests -q

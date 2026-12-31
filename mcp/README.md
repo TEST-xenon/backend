@@ -77,6 +77,10 @@ private keys.
 
 ## Tests
 
+GitHub runs the MCP source tests from the backend repository's root
+`.github/workflows/backend-ci.yml`. The Linux analyzer binary is generated for
+Docker builds; its lock hash is checked when the artifact is present.
+
 Run the unit and integration test suite from `mcp/` using the root `.venv`:
 ```powershell
 ..\.venv\Scripts\python.exe -m pytest tests -q

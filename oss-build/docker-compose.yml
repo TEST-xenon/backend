@@ -61,7 +61,16 @@ services:
     command: ["uvicorn", "--factory", "builder.app:main", "--host", "0.0.0.0", "--port", "8080"]
     environment:
       PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:-https://oss.encrypp.com}
-    volumes: ["buildwork:/work:ro", "buildstate:/state"]
+      PUBLISH_FRONTEND_DIR: /frontend
+    volumes:
+      - buildwork:/work:ro
+      - buildstate:/state
+      - type: bind
+        source: ${PUBLISH_FRONTEND_PUBLIC_HOST_DIR:?set PUBLISH_FRONTEND_PUBLIC_HOST_DIR in .env}
+        target: /frontend
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [internal, egress]
     cpus: 2.0
     mem_limit: 4g                          # the heavy one: builds must not starve the gateway
@@ -88,8 +97,17 @@ services:
       PUBLIC_REPO_URL: ${PUBLIC_REPO_URL:-}
       PUBLIC_GIT_NAME: ${PUBLIC_GIT_NAME:-Encrypp Release}
       PUBLIC_GIT_EMAIL: ${PUBLIC_GIT_EMAIL:-}
+      PUBLISH_FRONTEND_DIR: /frontend
     secrets: [cloudflare_api_token, public_repo_key]
-    volumes: ["buildwork:/work:ro", "publishstate:/state"]
+    volumes:
+      - buildwork:/work:ro
+      - publishstate:/state
+      - type: bind
+        source: ${PUBLISH_FRONTEND_PUBLIC_HOST_DIR:?set PUBLISH_FRONTEND_PUBLIC_HOST_DIR in .env}
+        target: /frontend
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on: [signer]
     networks: [internal, egress]
     cpus: 2.0
