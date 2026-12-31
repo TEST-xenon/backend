@@ -74,6 +74,8 @@ class Runner:
         })
         if os.environ.get("PUBLISH_FRONTEND_DIR"):
             e["PUBLISH_FRONTEND_DIR"] = os.environ["PUBLISH_FRONTEND_DIR"]
+        if os.environ.get("PUBLISH_EDGE_DIR"):
+            e["PUBLISH_EDGE_DIR"] = os.environ["PUBLISH_EDGE_DIR"]
         return e
 
     def dry_run(self, checkout: str, version: str, summary: str) -> Result:

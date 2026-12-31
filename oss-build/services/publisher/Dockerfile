@@ -18,6 +18,8 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../
 WORKDIR /app
 COPY libs/common /app/libs/common
 COPY services/publisher /app/services/publisher
+COPY edge /app/edge
+ENV PUBLISH_EDGE_DIR=/app/edge
 RUN pip install ./libs/common ./services/publisher && useradd --system --uid 10001 --no-create-home app \
     && mkdir /state /work && chown 10001 /state /work
 USER 10001

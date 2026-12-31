@@ -45,7 +45,9 @@ The publisher runs the tag's code, so a bad dependency there could take the Clou
 ### Known limits (honest)
 
 - A restart in the middle of a release marks it `failed` ("interrupted") instead of running it again, because it may already be live. The daily retry then rejects it ("version not higher") if it is live; check the site and, if needed, run the export by hand.
-- The first real deploy needs the publisher's copy of the live site seeded once: the full folder that is live now (page, archives, data, the demo video, which is not in the repository) copied to `<publishstate>/publish-state/site`.
+- The first real deploy needs the publisher's copy of the live site seeded once: the full folder that is live now (page, archives, data, the demo video, which is not in the repository) copied to `<publishstate>/publish-state/site` (or seeded via `publish adopt -from <folder>`).
+- The retired `deploy/build-server` entrypoint also ran a daily `publish status -notify` check (and `publish status -notify -summary` on Mondays) for expiry warnings and weekly summaries; those scheduled checks are not yet wired into `oss-build`.
+- `builder` and `publisher` set `PUBLISH_EDGE_DIR=/app/edge` (packaged from `backend/oss-build/edge/`) and mount the approved `frontend/oss-download-host/public/` snapshot read-only at `/frontend`. Set `PUBLISH_FRONTEND_PUBLIC_HOST_DIR` to an existing immutable checkout or copied snapshot before starting Compose. Keep that snapshot fixed throughout a release; a missing mount fails startup. Wrangler uploads use `WRANGLER_HIDE_BANNER=true`.
 - Dry runs need the scanner's rehearsal mode (the only way to accept a throwaway key); the builder treats any warning that mode tolerates as a failure.
 - `publish data` (knowledge data updates) and `publish static` still sign with a key file, not through the signer. Data updates are not part of this chain yet.
 - gitleaks, govulncheck and the race detector run in the scanner's CI, not in this chain.
@@ -117,7 +119,7 @@ Security design for the webhook:
 
 **`PQCPlatform` is out of scope (owner).** It has no backend service decided yet. Nothing here refers to it.
 
-**MCP is hosted, in its own repository beside this folder (`../mcp/`).** See [`../mcp/README.md`](../mcp/README.md) and [`../../ENCRYPP-MASTER.md`](../../ENCRYPP-MASTER.md). It has its own Git boundary, CI workflow, Compose project, database, networks, volumes and logins. No public tunnel or real account has been configured. The private gap finder and public repository fetching are later milestones.
+**MCP is hosted in the sibling `mcp/` folder of the backend repository.** See [`../mcp/README.md`](../mcp/README.md). It has a separate Compose project, database, networks, volumes and logins. Its runtime must remain isolated from release signing credentials. Local MCP development is in [`../mcp-development/`](../mcp-development/README.md).
 
 **Extensible by design (owner):** any new feature must be addable as a new service without changing the others. See "Adding a service" below.
 
