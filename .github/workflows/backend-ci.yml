@@ -120,6 +120,18 @@ jobs:
 
   oss-build-tests:
     runs-on: ubuntu-latest
+    services:
+      pg:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     defaults:
       run:
         working-directory: oss-build
@@ -131,7 +143,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: |
-          pip install --no-cache-dir pytest httpx fastapi uvicorn cryptography psycopg[binary] pgserver
+      - env:
+          OSS_BUILD_PG_HOST: 127.0.0.1
+          OSS_BUILD_PG_PORT: "5432"
+        run: |
+          pip install --no-cache-dir pytest httpx fastapi uvicorn cryptography psycopg[binary]
           pip install --no-cache-dir --no-deps -e libs/common -e services/oss-build -e services/gateway -e services/signer -e services/builder -e services/publisher -e services/notifier
           pytest -p no:cacheprovider -q
