@@ -28,7 +28,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install pytest pgserver cryptography
-          python -m pip install -e libs/common -e services/builder -e services/publisher
+          python -m pip install -e libs/common -e services/notifier -e services/gateway -e services/builder -e services/signer -e services/publisher -e services/oss-build
       - name: Test migrated edge and release integration
         working-directory: oss-build
         run: python -m pytest -q tests/test_edge_worker.py services/builder/tests services/publisher/tests
