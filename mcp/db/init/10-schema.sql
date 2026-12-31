@@ -19,7 +19,7 @@ CREATE TABLE mcp.consents (
     id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id     uuid NOT NULL REFERENCES mcp.accounts ON DELETE CASCADE,
     notice_version text NOT NULL,
-    kind           text NOT NULL CHECK (kind IN ('terms', 'content')),
+    kind           text NOT NULL CHECK (kind IN ('terms', 'content', 'research')),
     given          boolean NOT NULL,
     at             timestamptz NOT NULL DEFAULT now()
 );
@@ -253,4 +253,41 @@ CREATE TABLE mcp.feedback (
     category   text,
     at         timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE mcp.research_drafts (
+    id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id            uuid NOT NULL REFERENCES mcp.accounts ON DELETE CASCADE,
+    submission_type       text NOT NULL CHECK (submission_type IN ('scan_example', 'detection_feedback', 'conversation_example')),
+    consent_version       text NOT NULL,
+    provenance            text NOT NULL,
+    scan_id               uuid REFERENCES mcp.scans ON DELETE CASCADE,
+    finding_id            text,
+    contains_code_context boolean NOT NULL DEFAULT false,
+    contains_repo_detail  boolean NOT NULL DEFAULT false,
+    payload               jsonb NOT NULL,
+    payload_sha256        text NOT NULL CHECK (length(payload_sha256) = 64),
+    status                text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'canceled', 'expired')),
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    expires_at            timestamptz NOT NULL DEFAULT now() + interval '30 minutes',
+    confirmed_at          timestamptz
+);
+CREATE INDEX research_drafts_account ON mcp.research_drafts (account_id, created_at DESC);
+CREATE INDEX research_drafts_expires ON mcp.research_drafts (expires_at);
+CREATE TABLE mcp.research_outbox (
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    idempotency_key text NOT NULL UNIQUE,
+    account_id      uuid REFERENCES mcp.accounts ON DELETE SET NULL,
+    event_kind      text NOT NULL CHECK (event_kind IN ('lookup_event', 'finding_filter_aggregate', 'confirmed_submission', 'withdraw_submission', 'delete_actor_data')),
+    payload         jsonb NOT NULL,
+    status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed', 'dropped')),
+    attempts        integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts    integer NOT NULL DEFAULT 6 CHECK (max_attempts BETWEEN 1 AND 20),
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    last_error      text,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    delivered_at    timestamptz,
+    expires_at      timestamptz NOT NULL DEFAULT now() + interval '7 days'
+);
+CREATE INDEX research_outbox_pending ON mcp.research_outbox (next_attempt_at) WHERE status = 'pending';
+CREATE INDEX research_outbox_account ON mcp.research_outbox (account_id) WHERE account_id IS NOT NULL;
+CREATE INDEX research_outbox_expires ON mcp.research_outbox (expires_at);
 RESET ROLE;

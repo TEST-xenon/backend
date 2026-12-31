@@ -99,21 +99,42 @@ def test_discord_notifications_start_success_and_export(pg, tmp_path, monkeypatc
     assert w.run_once() is True
 
     channels_and_msgs = [(c, m) for c, m in delivered]
-    assert any(c == "releases" and "started" in m for c, m in channels_and_msgs)
-    assert any(c == "releases" and "is live at https://encrypp-test.pages.dev" in m for c, m in channels_and_msgs)
-    assert any(c == "releases" and "public repository has the source and the tag" in m for c, m in channels_and_msgs)
+    started_msg = next(m for c, m in channels_and_msgs if c == "releases" and "started" in m)
+    assert "## \u25b8 Release 0.9.1 started" in started_msg
+    assert "### Plan" in started_msg
+    assert "1  checks on the commit" in started_msg
+
+    checks_msg = next(m for c, m in channels_and_msgs if c == "releases" and "checks and build passed" in m)
+    assert f"commit {sha[:10]}" in checks_msg
+    assert "### Dry-run steps" in checks_msg
+
+    live_msg = next(m for c, m in channels_and_msgs if c == "releases" and "is live at https://encrypp-test.pages.dev" in m)
+    assert "## \u2713 release-0.9.1 is live at https://encrypp-test.pages.dev" in live_msg
+    assert "### Release" in live_msg
+    assert "\u25b8 Change: Test release 0.9.1" in live_msg
+    assert "### Steps" in live_msg
+    assert "\u2713 Deploy to Cloudflare Pages" in live_msg
+
+    export_msg = next(m for c, m in channels_and_msgs if c == "releases" and "public repository has the source and the tag" in m)
+    assert "## \u2713 Source for v0.9.1 is on the public repository" in export_msg
+    assert "### What was pushed" in export_msg
 
 
 def test_discord_notifications_failure_and_export_failure(pg, tmp_path, monkeypatch):
     r1, sha1 = _make_repo(tmp_path, "v0.9.2")
     notifier, delivered = _wire_fake_discord(tmp_path, monkeypatch)
 
-    # 1. Build failure -> alerts channel
+    # 1. Build failure -> alerts channel with rich failure sections + log tail
     w_fail = Worker(
         BuildStore(pg.connect("build_app")),
         FakeGitHub(sha1, note="Test release 0.9.2"),
         notifier,
-        FakeBuilder(answer={"kind": "failed", "reason": "tests failed", "steps": [], "tail": ["FAIL"]}),
+        FakeBuilder(answer={
+            "kind": "failed",
+            "reason": "tests failed",
+            "steps": [{"name": "Tests", "result": "failed", "took": "4s"}],
+            "tail": ["--- FAIL: TestX"],
+        }),
         FakeSigner(),
         FakePublisher(),
         public_url="https://encrypp-test.pages.dev",
@@ -126,18 +147,29 @@ def test_discord_notifications_failure_and_export_failure(pg, tmp_path, monkeypa
     )
     queue(pg.connect("build_app"), tag="v0.9.2", sha=sha1)
     assert w_fail.run_once() is True
-    assert any(c == "alerts" and "rejected" in m for c, m in delivered)
+    rej_msg = next(m for c, m in delivered if c == "alerts" and "rejected" in m)
+    assert "## \u2717 Release v0.9.2 rejected" in rej_msg
+    assert "### Reason" in rej_msg
+    assert "### Steps so far" in rej_msg
+    assert "### Last log lines" in rej_msg
+    assert "--- FAIL: TestX" in rej_msg
 
-    # 2. Live deploy succeeds, export fails -> releases (live) + alerts (export failed)
+    # 2. Deploy failure with rollback -> alerts channel
     delivered.clear()
     r2, sha2 = _make_repo(tmp_path, "v0.9.3")
-    w_exp_fail = Worker(
+    w_rb = Worker(
         BuildStore(pg.connect("build_app")),
         FakeGitHub(sha2, note="Test release 0.9.3"),
         notifier,
         FakeBuilder(),
         FakeSigner(),
-        FakePublisher(export={"kind": "failed", "reason": "Privacy check failed", "steps": [], "tail": []}),
+        FakePublisher(release={
+            "kind": "failed",
+            "reason": "Live check failed",
+            "rolled_back": True,
+            "steps": [{"name": "Deploy", "result": "ok", "took": "2s"}, {"name": "Live check", "result": "failed", "took": "1s"}],
+            "tail": ["live check: 404"],
+        }),
         public_url="https://encrypp-test.pages.dev",
         live_version=lambda: (0, 9, 0),
         repo="TEST-xenon/encrypp-scanner-private",
@@ -147,6 +179,39 @@ def test_discord_notifications_failure_and_export_failure(pg, tmp_path, monkeypa
         allowed_protocols="file",
     )
     queue(pg.connect("build_app"), tag="v0.9.3", sha=sha2)
+    assert w_rb.run_once() is True
+    rb_msg = next(m for c, m in delivered if c == "alerts" and "failed at sign and deploy" in m)
+    assert "### Live site" in rb_msg
+    assert "previous deployment was put back" in rb_msg
+    assert "live check: 404" in rb_msg
+
+    # 3. Live deploy succeeds, export fails -> releases (live) + alerts (export failed)
+    delivered.clear()
+    r3, sha3 = _make_repo(tmp_path, "v0.9.4")
+    w_exp_fail = Worker(
+        BuildStore(pg.connect("build_app")),
+        FakeGitHub(sha3, note="Test release 0.9.4"),
+        notifier,
+        FakeBuilder(),
+        FakeSigner(),
+        FakePublisher(export={
+            "kind": "failed",
+            "reason": "Privacy check failed",
+            "steps": [{"name": "Check nothing private", "result": "failed", "took": "1s"}],
+            "tail": ["CHANGELOG.md failed"],
+        }),
+        public_url="https://encrypp-test.pages.dev",
+        live_version=lambda: (0, 9, 0),
+        repo="TEST-xenon/encrypp-scanner-private",
+        remote=str(r3),
+        work_root=tmp_path / "work3",
+        token=None,
+        allowed_protocols="file",
+    )
+    queue(pg.connect("build_app"), tag="v0.9.4", sha=sha3)
     assert w_exp_fail.run_once() is True
     assert any(c == "releases" and "is live at https://encrypp-test.pages.dev" in m for c, m in delivered)
-    assert any(c == "alerts" and "public export failed: Privacy check failed" in m for c, m in delivered)
+    exp_fail_msg = next(m for c, m in delivered if c == "alerts" and "public export failed: Privacy check failed" in m)
+    assert "## \u2717 Release v0.9.4: public export failed" in exp_fail_msg
+    assert "### Steps so far" in exp_fail_msg
+    assert "### Last log lines" in exp_fail_msg

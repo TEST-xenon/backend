@@ -26,7 +26,7 @@ with httpx.Client(timeout=30) as client:
         actual_params = dict(params or {})
         actual_params["_meta"] = {"io.modelcontextprotocol/protocolVersion": version,
                                   "io.modelcontextprotocol/clientCapabilities": {}}
-        response = client.post(base + "/mcp", headers=sent,
+        response = client.post(base + "/api/mcp", headers=sent,
                                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": actual_params})
         if response.status_code >= 400:
             raise RuntimeError(f"MCP {method} returned {response.status_code}: {response.text[:300]}")

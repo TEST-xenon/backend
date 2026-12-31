@@ -47,6 +47,11 @@ class GitHubFetchRequest(BaseModel):
     timeout_seconds: int = Field(default=DEFAULT_FETCH_TIMEOUT_SECONDS, ge=5, le=300)
 
 
+class PublicRepoRequest(BaseModel):
+    owner: str = Field(min_length=1, max_length=39)
+    repo: str = Field(min_length=1, max_length=100)
+
+
 def _verify_github_dns_public() -> None:
     """Resolve github.com and require every returned IP to be globally routable public."""
     try:
@@ -128,6 +133,35 @@ def copy_sample(req: CopyRequest) -> dict[str, str]:
         shutil.rmtree(destination.parent, ignore_errors=True)
         raise HTTPException(500, "copy_failed") from None
     return {"status": "copied"}
+
+
+@app.post("/check-public")
+def check_public(req: PublicRepoRequest) -> dict[str, bool]:
+    """Confirm a canonical GitHub repository is anonymously readable.
+
+    Git runs without ambient credentials or a token. This endpoint is internal
+    to the hosted stack and is checked again at job start and result reads.
+    """
+    if not is_github_fetch_enabled():
+        raise HTTPException(403, "github_fetch_disabled")
+    try:
+        _verify_github_dns_public()
+        argv = build_ls_remote_argv(owner=req.owner, repo=req.repo)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run_git_with_optional_token(
+                argv, timeout_seconds=30, tmp_dir=Path(tmp), token=None,
+            )
+        if result.returncode != 0 or not result.stdout.strip():
+            raise HTTPException(404, "repository_not_public")
+        sha = result.stdout.splitlines()[0].split("\t", 1)[0].strip()
+        validate_commit_sha(sha)
+        return {"public": True}
+    except FetchSecurityError as exc:
+        if exc.code == "invalid_input":
+            raise HTTPException(422, "invalid_input") from None
+        raise HTTPException(503, "public_check_unavailable") from None
+    except subprocess.TimeoutExpired:
+        raise HTTPException(503, "public_check_unavailable") from None
 
 
 @app.post("/fetch-github")

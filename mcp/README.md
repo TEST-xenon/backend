@@ -8,6 +8,9 @@ This service always runs on Encrypp infrastructure:
 - **Desktop agents** connect to hosted MCP; local folder scans run through the
   installed scanner's outbound desktop bridge (there is no local STDIO MCP server).
 - **Authentication** uses Supabase OAuth 2.1 (Google and GitHub sign-in).
+- **Public GitHub repositories** can be scanned without a GitHub App
+  installation. The fetcher verifies anonymous access at submission, job start,
+  and result read; the scan is still tied to the authenticated Encrypp account.
 - **Private GitHub repositories** require dual authorization: both the user and
   the Encrypp GitHub App must have access to the repository.
 
@@ -22,7 +25,8 @@ on infrastructure separate from `../oss-build/` (release signing).
     and isolated offline analyzer (`services/analyzer/`).
   - Supabase OAuth 2.1 JWT verification (`RS256` / `ES256`), JWKS caching, RFC 9728
     Protected Resource Metadata, and automatic account binding (`mcp.identities`).
-  - GitHub App dual authorization (`mcp.github_installations`, `mcp.github_repo_grants`),
+  - Anonymous public-repository checks and GitHub App dual authorization for
+    private repositories (`mcp.github_installations`, `mcp.github_repo_grants`).
     OAuth state/token storage, and installation revalidation.
   - Outbound desktop bridge pairing, job queue, and result upload endpoints.
   - Postgres fair lease queue, heartbeats, expired-lease reaping, and atomic usage reservations.
@@ -34,9 +38,13 @@ on infrastructure separate from `../oss-build/` (release signing).
     until explicitly enabled with nonempty Stripe secret files.
   - `GAP_FINDER_ENABLED`: Private deterministic gap finder stays disabled until
     owner-supplied rules are mounted at `GAP_FINDER_RULES_HOST_DIR`.
+  - `RESEARCH_ENABLED`: Consent-based private research data layer (lookup events,
+    finding-filter aggregates, and draft-reviewed scan/feedback/conversation
+    submissions routed through an outbox to isolated `research-ingest` -> `research-db`).
 - **Requires owner credentials or infrastructure**:
   - Supabase project URL and publishable key (`SUPABASE_PROJECT_URL`, `SUPABASE_PUBLISHABLE_KEY`).
-  - GitHub App ID, client ID/secret, private key, webhook secret, and token encryption key.
+  - GitHub App ID, client ID/secret, private key, webhook secret, and token
+    encryption key before enabling private-repository scans.
   - Host secret files (defaults under `/etc/encrypp/secrets/`, configurable via `*_HOST_FILE` env vars).
   - Verified host egress firewall on `fetcher`, TLS reverse proxy for `encrypp.com`, and Stripe credentials if enabling billing.
 - **Not implemented / not verified here**:
@@ -52,15 +60,15 @@ private keys.
 - **Required in production**: `ENCRYPP_ENV=production`, `MCP_ALLOWED_HOST`,
   `MCP_RESOURCE_URL`, `MCP_AUTH_MODE=supabase`, `SUPABASE_PROJECT_URL`,
   `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_AUDIENCE=authenticated`, and host paths
-  for `*_HOST_FILE` secrets (`DB_POSTGRES_PASSWORD_HOST_FILE`,
+  for required `*_HOST_FILE` secrets (`DB_POSTGRES_PASSWORD_HOST_FILE`,
   `DB_API_PASSWORD_HOST_FILE`, `DB_ADMIN_PASSWORD_HOST_FILE`,
-  `GITHUB_APP_*_HOST_FILE`, `GITHUB_TOKEN_ENCRYPTION_KEY_HOST_FILE`,
   `METRICS_TOKEN_HOST_FILE`).
 - **Optional**: `MCP_DESKTOP_CLIENT_IDS`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`,
-  `GITHUB_APP_CALLBACK_URL`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM`.
+  `GITHUB_APP_CALLBACK_URL`, `GITHUB_APP_*_HOST_FILE`,
+  `GITHUB_TOKEN_ENCRYPTION_KEY_HOST_FILE`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM`.
 - **Fail-closed flags (default `false`)**: `GITHUB_FETCH_ENABLED`,
-  `GITHUB_EGRESS_FIREWALL_VERIFIED`, `GAP_FINDER_ENABLED`, `BILLING_ENABLED`.
-  Production startup rejects `MCP_AUTH_MODE=invite_key`.
+  `GITHUB_EGRESS_FIREWALL_VERIFIED`, `GAP_FINDER_ENABLED`, `BILLING_ENABLED`,
+  `RESEARCH_ENABLED`. Production startup rejects `MCP_AUTH_MODE=invite_key`.
 
 ## Production deployment entry point
 

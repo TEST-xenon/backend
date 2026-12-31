@@ -4,6 +4,7 @@ project's own schema and grants applied, so tests exercise the real least-privil
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -26,6 +27,18 @@ class Pg:
 
 @pytest.fixture(scope="session")
 def pg(tmp_path_factory):
+    ext_host = os.environ.get("OSS_BUILD_PG_HOST", "").strip()
+    if ext_host:
+        db = Pg(ext_host, int(os.environ.get("OSS_BUILD_PG_PORT", "5432")))
+        admin = db.connect("postgres")
+        admin.execute((INIT / "10-schema.sql").read_text(encoding="utf-8"))
+        admin.execute("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='gateway_app') THEN CREATE ROLE gateway_app LOGIN; END IF; END $$;")
+        admin.execute("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='build_app') THEN CREATE ROLE build_app LOGIN; END IF; END $$;")
+        admin.execute((INIT / "20-grants.sql").read_text(encoding="utf-8"))
+        yield db
+        admin.close()
+        return
+
     pgserver = pytest.importorskip("pgserver")
     server = pgserver.get_server(tmp_path_factory.mktemp("pg"))
     u = urlparse(server.get_uri())

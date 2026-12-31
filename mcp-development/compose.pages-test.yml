@@ -1,0 +1,29 @@
+# Test-only tunnel from Cloudflare to the local Docker MCP stack.
+# Requires a token file created by the owner; never use this override in production.
+services:
+  api:
+    environment:
+      MCP_ALLOWED_HOST: ${MCP_TEST_ORIGIN_HOST:?set the tunnel public hostname}
+      MCP_AUTH_MODE: ${MCP_TEST_AUTH_MODE:-invite_key}
+      MCP_RESOURCE_URL: https://encrypp-test.pages.dev/api/mcp
+      SUPABASE_PROJECT_URL: ${MCP_TEST_SUPABASE_PROJECT_URL:-}
+      SUPABASE_PUBLISHABLE_KEY: ${MCP_TEST_SUPABASE_PUBLISHABLE_KEY:-}
+      MCP_DESKTOP_CLIENT_IDS: ${MCP_TEST_DESKTOP_CLIENT_IDS:-}
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/cloudflare_tunnel_token"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    secrets: [cloudflare_tunnel_token]
+    depends_on: [api]
+    networks: [edge, tunnel_out]
+
+networks:
+  tunnel_out: {}
+
+secrets:
+  cloudflare_tunnel_token: {file: ./secrets/cloudflare_tunnel_token}

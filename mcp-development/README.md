@@ -42,6 +42,91 @@ After the stack is healthy:
 ..\.venv\Scripts\python.exe scripts\verify-recovery.py
 ```
 
+To test an anonymous public GitHub scan through the same Docker services,
+use the development-only override. It enables GitHub egress only for the
+fetcher; it is not a production egress firewall configuration:
+
+```powershell
+docker compose -f compose.yml -f compose.public-test.yml up -d --build
+..\.venv\Scripts\python.exe scripts\verify-public.py
+```
+
+The script scans `FiloSottile/age` by default, retrieves findings and coverage,
+and confirms that an unavailable repository is rejected. Pass a different
+public `https://github.com/<owner>/<repo>` URL as its first argument if needed.
+Both `/api/mcp` (primary protocol endpoint) and `/mcp` (compatibility alias on
+the API gateway) are routed on localhost; static hosting keeps `/mcp` as the
+user-facing Connect MCP page.
+
+To enable the private research layer in local development, copy `.env.example`
+to `.env`, set `RESEARCH_ENABLED=true`, and recreate `api` (the disposable
+research DB secrets and `research-ingest` container are included in
+`compose.yml`).
+
+## Optional Cloudflare Pages test route
+
+The website's test-only Pages Function lives in
+`../../frontend/oss-download-host/functions/[[path]].js`. It is disabled until
+`MCP_TEST_PROXY_ENABLED=true` and `MCP_TEST_UPSTREAM_ORIGIN` are set on the
+**encrypp-test Pages project**. The site and production MCP configuration are
+untouched. See `../../frontend/oss-download-host/TEST_MCP_PAGES.md` for the
+owner's Cloudflare steps. The test tunnel container is started only when
+`compose.pages-test.yml` is explicitly included:
+
+```powershell
+Copy-Item .env.pages-test.example .env.pages-test
+# Edit MCP_TEST_ORIGIN_HOST in .env.pages-test to the public tunnel hostname.
+# Put the Cloudflare tunnel token in ignored secrets/cloudflare_tunnel_token.
+docker compose --env-file .env.pages-test -f compose.yml -f compose.public-test.yml -f compose.pages-test.yml up -d --build
+```
+
+The tunnel's published application service must be `http://api:8080`.
+Keep the tunnel hostname separate from `encrypp-test.pages.dev`. Do not enable
+the Pages proxy until its origin responds and the Pages Function is deployed.
+
+### Temporary Quick Tunnel smoke test
+
+When no domain is available for a named tunnel, `compose.quick-test.yml` can
+exercise the hosted test Pages route through a random `trycloudflare.com` URL.
+This is development-only: the URL changes when `quick-tunnel` restarts, there
+is no uptime guarantee, and Cloudflare Quick Tunnels do not support SSE. The
+test edge gate requires a random credential on every request, so the raw
+tunnel URL cannot call MCP tools without the encrypted Pages bindings.
+
+From this directory, create `secrets/pages_client_id` and
+`secrets/pages_client_secret` with independent 48-byte or longer random values.
+Keep them out of Git. Set `MCP_TEST_ORIGIN_HOST=pending.trycloudflare.com` in an
+ignored `.env.quick-test`, then run:
+
+```powershell
+docker compose --env-file .env.quick-test -f compose.yml -f compose.public-test.yml -f compose.quick-test.yml up -d --build
+docker logs encrypp-mcp-dev-quick-tunnel-1
+```
+
+Copy only the generated hostname into `.env.quick-test`, then recreate just
+the API with `docker compose --env-file .env.quick-test -f compose.yml -f
+compose.public-test.yml -f compose.quick-test.yml up -d --no-deps api`.
+Run `scripts/configure-pages-quick-test.py` with the full Quick Tunnel HTTPS
+origin to set encrypted bindings on **encrypp-test** only, then redeploy that
+Pages project. The script never prints credential values. After a tunnel
+restart, repeat the hostname, API, binding, and deployment steps. Disable
+`MCP_TEST_PROXY_ENABLED` on the Pages project when ending the test.
+
+An unauthenticated `https://encrypp-test.pages.dev/mcp` request should return
+the API's 401; the raw Quick Tunnel URL should return 403. An authenticated
+MCP public-repository scan can be tested with `scripts/verify-public.py
+https://github.com/FiloSottile/age https://encrypp-test.pages.dev/mcp`.
+
+The temporary route currently runs in `invite_key` mode. To test Supabase
+OAuth, create a short-lived Supabase Management API token scoped to project
+`umbcevvtuwgmmwvpoeiw` with Auth config read/write and project admin write
+permissions. Save it only to ignored `secrets/supabase_management_token`.
+`scripts/configure-supabase-test-auth.py` previews the exact Site URL and
+redirect-list change; add `--apply` to make it. The script preserves the
+production callback. The existing Codex Supabase MCP connection is read-only
+and does not expose an Auth configuration tool. The shared Site URL change
+affects consent flows for other clients until restored.
+
 To mint an additional disposable invitation:
 
 ```powershell

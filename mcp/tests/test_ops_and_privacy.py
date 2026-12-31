@@ -23,9 +23,14 @@ def test_config_validation_production_fail_closed() -> None:
     })
     assert bad["ok"] is False
     assert any("invite_key" in e for e in bad["errors"])
-    assert any("GITHUB_APP_ID" in e for e in bad["errors"])
-    assert any("GITHUB_APP_PRIVATE_KEY_FILE" in e for e in bad["errors"])
     assert any("GITHUB_EGRESS_FIREWALL_VERIFIED" in e for e in bad["errors"])
+    assert any("Private repository scanning is unavailable" in w for w in bad["warnings"])
+
+    partial_app = validate_startup_config({
+        "GITHUB_FETCH_ENABLED": "true",
+        "GITHUB_APP_ID": "12345",
+    })
+    assert any("GITHUB_APP_PRIVATE_KEY_FILE" in e for e in partial_app["errors"])
 
     override = validate_startup_config({
         "ENCRYPP_ENV": "production",

@@ -1,1 +1,1 @@
-"""Local sample copier; public repository fetching begins in a later milestone."""
+"""Isolated sample copier and restricted GitHub repository fetcher."""

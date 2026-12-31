@@ -467,6 +467,7 @@ class FakeHTTP:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
         self.commit_sha = "a" * 40
+        self.public_repos: set[tuple[str, str]] = set()
 
     def get(self, url: str, timeout: int = 10):
         self.calls.append((url, None))
@@ -478,6 +479,11 @@ class FakeHTTP:
 
     def post(self, url: str, json: dict[str, Any] | None = None, timeout: int = 10):
         self.calls.append((url, json))
+        if url.endswith("/check-public"):
+            assert json is not None
+            if (json["owner"], json["repo"]) in self.public_repos:
+                return FakeResponse(200, {"public": True})
+            return FakeResponse(404, {"detail": "repository_not_public"})
         if url.endswith("/copy-sample"):
             return FakeResponse(200, {"status": "copied"})
         if url.endswith("/fetch-github"):
@@ -620,6 +626,42 @@ def test_oauth_metadata_and_guard_challenges(hosted_env):
     resp = client.get("/account", headers={"host": ALLOWED_HOST, "authorization": f"Bearer {good}"})
     assert resp.status_code == 200
     assert resp.json()["id"] == hosted_env["acct_a"]
+
+
+def test_public_github_scan_without_app_rechecks_access(hosted_env):
+    api_app.configure_runtime(github_fetch_enabled=True)
+    acct = hosted_env["acct_b"]
+    http = hosted_env["http"]
+    http.public_repos.add(("acme", "public-repo"))
+
+    private = _call_as(acct, frozenset(), api_app.start_scan, "https://github.com/acme/private-repo")
+    assert private["error"]["code"] == "repository_not_authorized"
+    invalid_id = _call_as(acct, frozenset(), api_app.start_scan, "https://github.com/acme/public-repo", installation_id=0)
+    assert invalid_id["error"]["code"] == "repository_not_authorized"
+
+    queued = _call_as(acct, frozenset(), api_app.start_scan, "https://github.com/acme/public-repo")
+    assert queued["status"] == "queued"
+    scan_id = queued["scan_id"]
+    assert hosted_env["db"].scans[scan_id]["installation_id"] is None
+    assert api_app.process_one("public-worker") is True
+    assert hosted_env["db"].scans[scan_id]["status"] == "done"
+    assert hosted_env["seen_tokens"] == []
+    fetch_calls = [payload for url, payload in http.calls if url.endswith("/fetch-github")]
+    assert len(fetch_calls) == 1 and "token" not in fetch_calls[0]
+    assert _call_as(acct, frozenset(), api_app.get_scan, scan_id)["status"] == "done"
+
+    # A repository made private later must stop exposing its old results.
+    http.public_repos.clear()
+    assert _call_as(acct, frozenset(), api_app.get_scan, scan_id)["error"]["code"] == "repository_not_authorized"
+    assert _call_as(acct, frozenset(), api_app.list_scans)["scans"] == []
+
+    # Revocation between submission and worker start must stop the fetch.
+    http.public_repos.add(("acme", "public-repo"))
+    queued_again = _call_as(acct, frozenset(), api_app.start_scan, "https://github.com/acme/public-repo")
+    http.public_repos.clear()
+    assert api_app.process_one("public-worker-2") is True
+    assert hosted_env["db"].scans[queued_again["scan_id"]]["status"] == "failed"
+    assert len([url for url, _ in http.calls if url.endswith("/fetch-github")]) == 1
 
 
 def test_end_to_end_github_auth_reservation_worker_and_revocation(hosted_env):
