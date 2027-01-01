@@ -79,7 +79,7 @@ private keys.
    ```
    This writes `services/analyzer/bin/scanner` and `scanner.lock`, which are
    verified by SHA-256 during the `analyzer` Docker image build.
-2. Validate and start the production stack from `mcp/`:
+2. Validate and start the production stack from `mcp/` (add `--profile research` only if enabling `RESEARCH_ENABLED=true` with populated `RESEARCH_DB_*_HOST_FILE` secrets):
    ```sh
    docker compose -f compose.production.yml --env-file .env.production up -d --build
    ```

@@ -19,6 +19,6 @@ credentials and network permissions differ.
 Each Python stack manages its own isolated dependencies and lockfile with `uv`
 (`mcp/pyproject.toml` + `mcp/uv.lock` → `mcp/.venv/`, and
 `oss-build/pyproject.toml` + `oss-build/uv.lock` → `oss-build/.venv/`).
-Multi-stage Dockerfiles build from those lockfiles, and Oracle host setup
-(Docker `local` log limits, weekly image/cache pruning, and restricted CD) lives
-under [`ops/oracle/`](ops/oracle/README.md).
+Multi-stage Dockerfiles build from those lockfiles, and Oracle VM sizing,
+Docker `local` log limits, weekly image/cache pruning, and `feature` → `main`
+restricted CD live under [`ops/oracle/`](ops/oracle/README.md).
