@@ -1,12 +1,16 @@
 from pathlib import Path
+from typing import Any
 from uuid import UUID
+import asyncio
 import os
 import re
 import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 
+import anyio
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -73,6 +77,22 @@ class GitHubFetchRequest(BaseModel):
 class PublicRepoRequest(BaseModel):
     owner: str = Field(min_length=1, max_length=39)
     repo: str = Field(min_length=1, max_length=100)
+
+
+_PUBLIC_CHECK_SEMAPHORE = threading.BoundedSemaphore(4)
+_ASYNC_CHECK_SEMAPHORE: asyncio.Semaphore | None = None
+_ASYNC_INFLIGHT: dict[tuple[str, str], asyncio.Future[dict[str, bool]]] = {}
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_PUBLIC_CHECKS: dict[tuple[str, str], tuple[threading.Event, dict[str, Any]]] = {}
+_NOT_PUBLIC_GIT_ERRORS = (
+    "repository not found",
+    "could not read username",
+    "terminal prompts disabled",
+    "authentication failed",
+    "does not appear to be a git repository",
+    "returned error: 403",
+    "returned error: 404",
+)
 
 
 def _verify_github_dns_public() -> None:
@@ -162,33 +182,96 @@ def copy_sample(req: CopyRequest) -> dict[str, str]:
     return {"status": "copied"}
 
 
-@app.post("/check-public")
 def check_public(req: PublicRepoRequest) -> dict[str, bool]:
     """Confirm a canonical GitHub repository is anonymously readable.
 
     Git runs without ambient credentials or a token (ls-remote only; no clone
     or /work checkout). Intentionally stays available even when Oracle-hosted
     cloning (GITHUB_FETCH_ENABLED=false) is off so paired-device GitHub jobs
-    can still validate public visibility.
+    can still validate public visibility. Concurrent checks for the same
+    repository share the in-flight probe (no post-completion caching) and
+    subprocess concurrency is bounded to stay safely below container pids_limit.
     """
+    key = (req.owner.lower(), req.repo.lower())
+    owner_exec = False
+    with _INFLIGHT_LOCK:
+        entry = _INFLIGHT_PUBLIC_CHECKS.get(key)
+        if entry is None:
+            entry = (threading.Event(), {})
+            _INFLIGHT_PUBLIC_CHECKS[key] = entry
+            owner_exec = True
+    done_event, outcome = entry
+    if not owner_exec:
+        done_event.wait(timeout=35)
+        if "result" in outcome:
+            return outcome["result"]
+        if "exc" in outcome:
+            raise outcome["exc"]
+        raise HTTPException(503, "public_check_unavailable")
+
     try:
         _verify_github_dns_public()
         argv = build_ls_remote_argv(owner=req.owner, repo=req.repo)
-        with tempfile.TemporaryDirectory() as tmp:
-            result = _run_git_with_optional_token(
-                argv, timeout_seconds=30, tmp_dir=Path(tmp), token=None,
-            )
+        with _PUBLIC_CHECK_SEMAPHORE:
+            with tempfile.TemporaryDirectory() as tmp:
+                result = _run_git_with_optional_token(
+                    argv, timeout_seconds=30, tmp_dir=Path(tmp), token=None,
+                )
         if result.returncode != 0 or not result.stdout.strip():
-            raise HTTPException(404, "repository_not_public")
+            stderr_raw = getattr(result, "stderr", "") or ""
+            stderr_lower = stderr_raw.lower()
+            if not stderr_lower or any(marker in stderr_lower for marker in _NOT_PUBLIC_GIT_ERRORS):
+                raise HTTPException(404, "repository_not_public")
+            raise HTTPException(503, "public_check_unavailable")
         sha = result.stdout.splitlines()[0].split("\t", 1)[0].strip()
         validate_commit_sha(sha)
-        return {"public": True}
+        res = {"public": True}
+        outcome["result"] = res
+        return res
+    except HTTPException as exc:
+        outcome["exc"] = exc
+        raise
     except FetchSecurityError as exc:
-        if exc.code == "invalid_input":
-            raise HTTPException(422, "invalid_input") from None
-        raise HTTPException(503, "public_check_unavailable") from None
-    except subprocess.TimeoutExpired:
-        raise HTTPException(503, "public_check_unavailable") from None
+        http_exc = HTTPException(422, "invalid_input") if exc.code == "invalid_input" else HTTPException(503, "public_check_unavailable")
+        outcome["exc"] = http_exc
+        raise http_exc from None
+    except (subprocess.TimeoutExpired, OSError):
+        http_exc = HTTPException(503, "public_check_unavailable")
+        outcome["exc"] = http_exc
+        raise http_exc from None
+    finally:
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_PUBLIC_CHECKS.get(key) is entry:
+                _INFLIGHT_PUBLIC_CHECKS.pop(key, None)
+        done_event.set()
+
+
+@app.post("/check-public")
+async def check_public_endpoint(req: PublicRepoRequest) -> dict[str, bool]:
+    """Bounded async wrapper so queued concurrent checks do not spawn extra OS threads."""
+    global _ASYNC_CHECK_SEMAPHORE
+    if _ASYNC_CHECK_SEMAPHORE is None:
+        _ASYNC_CHECK_SEMAPHORE = asyncio.Semaphore(4)
+    key = (req.owner.lower(), req.repo.lower())
+    existing = _ASYNC_INFLIGHT.get(key)
+    if existing is not None:
+        return await asyncio.shield(existing)
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, bool]] = loop.create_future()
+    _ASYNC_INFLIGHT[key] = fut
+    try:
+        async with _ASYNC_CHECK_SEMAPHORE:
+            res = await anyio.to_thread.run_sync(check_public, req)
+        if not fut.done():
+            fut.set_result(res)
+        return res
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        if _ASYNC_INFLIGHT.get(key) is fut:
+            _ASYNC_INFLIGHT.pop(key, None)
 
 
 @app.post("/fetch-github")

@@ -1624,4 +1624,27 @@ def test_paired_device_private_repo_authorization_revocation_and_research(hosted
     assert _call_as(acct_a, ro_rw, api_app.list_scans)["scans"] == []
 
 
+def test_list_scans_public_device_github_without_app_config(hosted_env, monkeypatch):
+    acct_a = hosted_env["acct_a"]
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+    api_app.configure_runtime(github_fetch_enabled=False, allowed_hosts=("mcp.encrypp.com",))
+    hosted_env["http"].public_repos.add(("acme", "public-only"))
+    client = TestClient(api_app.app)
+
+    def fail_sync(**_kwargs):
+        raise api_app.GitHubServiceError("github_app_not_configured", "No GitHub App configured")
+
+    monkeypatch.setattr(api_app._state.github_service, "sync_user_installations", fail_sync)
+
+    pair = _call_as(acct_a, ro_rw, api_app.pair_scanner)
+    claim = client.post("/desktop/pair/claim", headers={"host": "mcp.encrypp.com"}, json={"pair_code": pair["pair_code"], "accept_github": True})
+    assert claim.status_code == 200
+    pub_job = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/public-only")
+    assert "scan_id" in pub_job
+
+    listed = _call_as(acct_a, ro_rw, api_app.list_scans)
+    assert [s["scan_id"] for s in listed["scans"]] == [pub_job["scan_id"]]
+
+
+
 

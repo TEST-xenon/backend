@@ -234,3 +234,28 @@ def test_fetcher_sample_endpoints_blocked_in_production(tmp_path: Path, monkeypa
     assert client.post("/copy-sample", json={"job_id": str(uuid4()), "sample": "python"}).status_code == 403
 
 
+def test_public_repository_check_transient_errors_return_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetcher_app, "_verify_github_dns_public", lambda: None)
+    req = fetcher_app.PublicRepoRequest(owner="acme", repo="busy-repo")
+
+    def raise_blocking(*_args, **_kwargs):
+        raise BlockingIOError(11, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(fetcher_app, "_run_git_with_optional_token", raise_blocking)
+    with pytest.raises(HTTPException) as exc:
+        fetcher_app.check_public(req)
+    assert exc.value.status_code == 503
+    assert exc.value.detail == "public_check_unavailable"
+
+    monkeypatch.setattr(
+        fetcher_app,
+        "_run_git_with_optional_token",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=128, stdout="", stderr="fatal: unable to fork"),
+    )
+    with pytest.raises(HTTPException) as exc2:
+        fetcher_app.check_public(req)
+    assert exc2.value.status_code == 503
+    assert exc2.value.detail == "public_check_unavailable"
+
+
+

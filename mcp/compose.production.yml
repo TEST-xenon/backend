@@ -193,7 +193,7 @@ services:
     networks: [fetchnet, github_egress]
     cpus: 1.0
     mem_limit: 2g
-    pids_limit: 64
+    pids_limit: 96
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
       interval: 10s

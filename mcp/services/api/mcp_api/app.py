@@ -1318,15 +1318,19 @@ def list_scans(limit: int = 25) -> dict:
                 "SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR github_repo IS NOT NULL OR %s) ORDER BY created_at DESC LIMIT %s",
                 (UUID(who), _desktop_client_allowed(), limit),
             ).fetchall()
-            github_rows = any(row["kind"] == "github" or _is_device_github_scan(row) for row in rows)
-            if github_rows:
+            private_github_rows = any(
+                (row["kind"] == "github" or _is_device_github_scan(row))
+                and row.get("installation_id") is not None
+                for row in rows
+            )
+            if private_github_rows:
                 try:
                     _state.ensure_github_service().sync_user_installations(account_id=who)
                 except GitHubServiceError:
                     return {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
             return {"scans": [
                 scan_view(row) for row in rows
-                if _check_github_read_access(who, row, online_verified=github_rows) is None
+                if _check_github_read_access(who, row, online_verified=private_github_rows) is None
             ]}
     return execute("list_scans", run, {"limit": limit})
 
