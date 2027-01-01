@@ -153,6 +153,7 @@ services:
 
   research-db:
     <<: *hardened
+    profiles: [research]
     image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     read_only: false
     user: "0:0"
@@ -176,6 +177,7 @@ services:
 
   research-ingest:
     <<: *hardened
+    profiles: [research]
     build: {context: ., dockerfile: services/research_ingest/Dockerfile}
     command: ["uvicorn", "mcp_research_ingest.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
     environment:
