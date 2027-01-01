@@ -1,13 +1,32 @@
-# One image recipe for every Python service. Build with: docker build --build-arg SERVICE=gateway -t encrypp-gateway .
-# The build context is backend/oss-build, so each service can install libs/common.
-FROM python:3.12-slim AS base
+# One multi-stage image recipe for Python services (`gateway`, `notifier`, `oss-build`).
+# Build with backend/oss-build as context: docker build --build-arg SERVICE=gateway -t encrypp-gateway .
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS builder
 ARG SERVICE
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
-RUN if [ "$SERVICE" = "oss-build" ]; then apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*; fi
+COPY --from=ghcr.io/astral-sh/uv:0.11.17@sha256:03bdc89bb97986288441d1e57f631b2427541ac6cce5cf65da41745d3f76 /uv /bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 WORKDIR /app
-COPY libs/common /app/libs/common
-COPY services/${SERVICE} /app/services/${SERVICE}
-RUN pip install ./libs/common ./services/${SERVICE} && useradd --system --uid 10001 --no-create-home app \
-    && mkdir /work && chown 10001 /work
+COPY pyproject.toml uv.lock ./
+COPY libs/common/pyproject.toml ./libs/common/pyproject.toml
+COPY services/builder/pyproject.toml ./services/builder/pyproject.toml
+COPY services/gateway/pyproject.toml ./services/gateway/pyproject.toml
+COPY services/notifier/pyproject.toml ./services/notifier/pyproject.toml
+COPY services/oss-build/pyproject.toml ./services/oss-build/pyproject.toml
+COPY services/publisher/pyproject.toml ./services/publisher/pyproject.toml
+COPY services/signer/pyproject.toml ./services/signer/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-workspace --package "encrypp-${SERVICE}"
+COPY libs/common ./libs/common
+COPY services/${SERVICE} ./services/${SERVICE}
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-editable --package "encrypp-${SERVICE}"
+
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+ARG SERVICE
+ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN if [ "$SERVICE" = "oss-build" ]; then apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*; fi \
+    && useradd --system --uid 10001 --no-create-home app \
+    && mkdir -p /app /work && chown 10001 /app /work
+WORKDIR /app
+COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
 USER 10001

@@ -1,0 +1,88 @@
+name: deploy-oracle
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mcp/**"
+      - "oss-build/**"
+      - "ops/oracle/**"
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: "Stack to deploy (mcp or oss-build)"
+        required: true
+        default: "mcp"
+        type: choice
+        options:
+          - mcp
+          - oss-build
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-oracle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    if: vars.ORACLE_DEPLOY_ENABLED == 'true'
+    outputs:
+      mcp: ${{ steps.filter.outputs.mcp }}
+      oss_build: ${{ steps.filter.outputs.oss_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mcp=$([ '${{ inputs.stack }}' = 'mcp' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            echo "oss_build=$([ '${{ inputs.stack }}' = 'oss-build' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD~1 HEAD)"
+          echo "mcp=$(echo "$changed" | grep -q '^mcp/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "oss_build=$(echo "$changed" | grep -q '^oss-build/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  deploy-mcp:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.mcp == 'true' && vars.ORACLE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy hosted MCP stack on Oracle MCP VM via command-restricted SSH
+        env:
+          SSH_KEY: ${{ secrets.ORACLE_MCP_SSH_KEY }}
+          SSH_HOST: ${{ secrets.ORACLE_MCP_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_MCP_USER }}
+          SSH_KNOWN_HOST: ${{ secrets.ORACLE_MCP_KNOWN_HOST }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_KEY" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          printf '%s\n' "$SSH_KNOWN_HOST" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          ssh -i "$HOME/.ssh/id_deploy" -o BatchMode=yes -o StrictHostKeyChecking=yes "${SSH_USER}@${SSH_HOST}" "mcp"
+
+  deploy-oss-build:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.oss_build == 'true' && vars.ORACLE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy oss-build stack on Oracle Release VM via command-restricted SSH
+        env:
+          SSH_KEY: ${{ secrets.ORACLE_OSS_BUILD_SSH_KEY }}
+          SSH_HOST: ${{ secrets.ORACLE_OSS_BUILD_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_OSS_BUILD_USER }}
+          SSH_KNOWN_HOST: ${{ secrets.ORACLE_OSS_BUILD_KNOWN_HOST }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_KEY" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          printf '%s\n' "$SSH_KNOWN_HOST" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          ssh -i "$HOME/.ssh/id_deploy" -o BatchMode=yes -o StrictHostKeyChecking=yes "${SSH_USER}@${SSH_HOST}" "oss-build"

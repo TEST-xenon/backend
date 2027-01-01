@@ -74,7 +74,8 @@ private keys.
 
 1. Build and lock the Linux analyzer binary from the scanner source:
    ```powershell
-   ..\.venv\Scripts\python.exe scripts\get-scanner.py
+   uv sync --frozen --all-extras --group dev
+   .venv\Scripts\python.exe scripts\get-scanner.py
    ```
    This writes `services/analyzer/bin/scanner` and `scanner.lock`, which are
    verified by SHA-256 during the `analyzer` Docker image build.
@@ -89,7 +90,8 @@ GitHub runs the MCP source tests from the backend repository's root
 `.github/workflows/backend-ci.yml`. The Linux analyzer binary is generated for
 Docker builds; its lock hash is checked when the artifact is present.
 
-Run the unit and integration test suite from `mcp/` using the root `.venv`:
+Run the unit and integration test suite from `mcp/` using its isolated `uv` environment:
 ```powershell
-..\.venv\Scripts\python.exe -m pytest tests -q
+uv sync --frozen --all-extras --group dev
+.venv\Scripts\python.exe -m pytest tests -q
 ```

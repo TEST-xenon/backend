@@ -19,7 +19,7 @@ x-hardened: &hardened
   security_opt: ["no-new-privileges:true"]
   tmpfs: ["/tmp:size=256m,noexec,nosuid"]
   pids_limit: 128
-  logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
+  logging: {driver: local, options: {max-size: "10m", max-file: "5"}}
 
 services:
   db:

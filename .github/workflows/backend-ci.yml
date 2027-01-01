@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,14 +18,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.17"
+          enable-cache: true
+          cache-dependency-glob: "mcp/uv.lock"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install MCP Python dependencies
+      - name: Verify MCP lockfile and install isolated dev environment
+        working-directory: mcp
         run: |
-          pip install --no-cache-dir pytest mcp==2.4.1 fastapi==0.169.1 uvicorn==0.58.0 'psycopg[binary]==3.3.11' httpx==0.29.0 PyJWT==2.15.1 cryptography==51.0.1 pydantic==2.12.5
+          uv lock --check
+          uv sync --frozen --all-extras --group dev
       - name: Generate disposable local dev secrets for Compose validation
-        run: python mcp-development/scripts/make-secrets.py
+        run: mcp/.venv/bin/python mcp-development/scripts/make-secrets.py
       - name: Validate development and production Compose specs
         run: |
           docker compose -f mcp-development/compose.yml config -q
@@ -40,9 +48,9 @@ jobs:
       - name: Run MCP unit and integration test suite
         working-directory: mcp
         run: |
-          pytest tests -q
-          python -c "from mcp_errors import ErrorCode, ERROR_REGISTRY; assert set(ErrorCode) == set(ERROR_REGISTRY)"
-          python -c "import sys; sys.path.insert(0,'services/api'); from mcp_api.config_validation import validate_startup_config; r=validate_startup_config({'ENCRYPP_ENV':'local'}); assert r['ok'] and not r['research_enabled'], r"
+          .venv/bin/python -m pytest tests -q
+          .venv/bin/python -c "from mcp_errors import ErrorCode, ERROR_REGISTRY; assert set(ErrorCode) == set(ERROR_REGISTRY)"
+          .venv/bin/python -c "import sys; sys.path.insert(0,'services/api'); from mcp_api.config_validation import validate_startup_config; r=validate_startup_config({'ENCRYPP_ENV':'local'}); assert r['ok'] and not r['research_enabled'], r"
 
   postgres-schema-and-docker-build:
     runs-on: ubuntu-latest
@@ -75,6 +83,7 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
       - name: Install PostgreSQL client
         run: |
           sudo apt-get update -qq
@@ -108,10 +117,16 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d research -f mcp/db/research_init/20-functions.sql
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d research -f mcp/db/research_init/30-grants.sql
           PGPASSWORD=ci_ingest_pw psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U research_ingest -d research -c "SELECT research.purge_expired();" -c "SELECT research.delete_actor_data('0123456789abcdef0123456789abcdef01234567');"
-      - name: Build MCP API, auth-ui, and research-ingest Docker images
+      - name: Build and smoke-check MCP multi-stage Docker images
         run: |
-          docker build -f mcp/services/api/Dockerfile mcp
-          docker build -f mcp/services/research_ingest/Dockerfile mcp
+          docker buildx build --load -f mcp/services/api/Dockerfile -t encrypp-mcp-api-ci mcp
+          docker buildx build --load -f mcp/services/fetcher/Dockerfile -t encrypp-mcp-fetcher-ci mcp
+          docker buildx build --load -f mcp/services/fetcher/Dockerfile.hosted -t encrypp-mcp-fetcher-hosted-ci mcp
+          docker buildx build --load -f mcp/services/research_ingest/Dockerfile -t encrypp-mcp-research-ingest-ci mcp
+          docker run --rm encrypp-mcp-api-ci python -c "import mcp_api.app, mcp_errors; print('api-ok')"
+          docker run --rm encrypp-mcp-fetcher-ci python -c "import mcp_fetcher.app, mcp_errors; print('fetcher-ok')"
+          docker run --rm encrypp-mcp-fetcher-hosted-ci python -c "import mcp_fetcher.app, mcp_errors; print('fetcher-hosted-ok')"
+          docker run --rm encrypp-mcp-research-ingest-ci python -c "import mcp_research_ingest.app; print('research-ingest-ok')"
 
   feedback-worker-tests:
     runs-on: ubuntu-latest
@@ -123,6 +138,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "feedback-worker/package-lock.json"
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: |
           npm test
@@ -147,21 +164,36 @@ jobs:
         working-directory: oss-build
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.17"
+          enable-cache: true
+          cache-dependency-glob: "oss-build/uv.lock"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - env:
+      - name: Verify oss-build lockfile, run tests, and smoke-check all service images
+        env:
           OSS_BUILD_PG_HOST: 127.0.0.1
           OSS_BUILD_PG_PORT: "5432"
         run: |
-          pip install --no-cache-dir pytest httpx fastapi uvicorn cryptography psycopg[binary]
-          pip install --no-cache-dir --no-deps -e libs/common -e services/oss-build -e services/gateway -e services/signer -e services/builder -e services/publisher -e services/notifier
-          pytest -p no:cacheprovider -q
+          uv lock --check
+          uv sync --frozen --all-packages --group dev
+          .venv/bin/python -m pytest -p no:cacheprovider -q
           docker compose --env-file .env.example config --quiet
-          docker build -f services/builder/Dockerfile -t encrypp-builder-ci .
+          docker buildx build --load --build-arg SERVICE=gateway -t encrypp-gateway-ci .
+          docker run --rm encrypp-gateway-ci python -c "import gateway.app; print('gateway-ok')"
+          docker buildx build --load --build-arg SERVICE=notifier -t encrypp-notifier-ci .
+          docker run --rm encrypp-notifier-ci python -c "import notifier.app; print('notifier-ok')"
+          docker buildx build --load --build-arg SERVICE=oss-build -t encrypp-oss-build-ci .
+          docker run --rm encrypp-oss-build-ci python -c "import oss_build.worker; print('oss-build-ok')"
+          docker buildx build --load -f services/signer/Dockerfile -t encrypp-signer-ci .
+          docker run --rm encrypp-signer-ci python -c "import signer.app; print('signer-ok')"
+          docker buildx build --load -f services/builder/Dockerfile -t encrypp-builder-ci .
           docker run --rm --entrypoint node encrypp-builder-ci /app/edge/test.mjs
-          docker build -f services/publisher/Dockerfile -t encrypp-publisher-ci .
+          docker buildx build --load -f services/publisher/Dockerfile -t encrypp-publisher-ci .
           docker run --rm --entrypoint node encrypp-publisher-ci /app/edge/test.mjs
