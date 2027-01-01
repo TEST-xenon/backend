@@ -45,5 +45,9 @@ listener or inbound firewall port is needed.
 Browser OAuth client IDs cannot call `pair_desktop` or `start_local_scan`, and
 desktop scan results are hidden from them. An OAuth client ID is a policy
 identifier, not proof of the physical device; pairing and local consent are
-the additional controls. Browser-based scans use the hosted GitHub path and
-still require separate repository authorization.
+the additional controls. Local folder scans execute on the user's installed
+scanner and do **not** consume the hosted daily quota (`MAX_PER_ACCOUNT_DAILY_SCANS`),
+which applies only to server-executed hosted scans. Pending desktop jobs remain
+bounded per account (`MAX_PER_ACCOUNT_PENDING`), paired with online checks,
+tool call rate limiting, and bounded upload payload caps. Browser-based scans
+use the hosted GitHub path and still require separate repository authorization.

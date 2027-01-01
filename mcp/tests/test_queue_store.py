@@ -13,6 +13,7 @@ API_DIR = Path(__file__).resolve().parents[1] / "services" / "api"
 if str(API_DIR) not in sys.path:
     sys.path.insert(0, str(API_DIR))
 
+from mcp_api.db_pool import PostgresConnectionPool  # noqa: E402
 from mcp_api.queue_store import InMemoryFairQueue  # noqa: E402
 
 
@@ -104,3 +105,57 @@ def test_concurrent_workers_never_double_acquire_and_metrics_are_safe() -> None:
     assert snap["queued"] == 0
     assert "acct-" not in str(snap)
     assert "sample:" not in str(snap)
+
+
+def test_postgres_connection_pool_reuses_and_bounds_connections() -> None:
+    created: list[object] = []
+
+    class DummyConn:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+            self.broken = False
+            self.commits = 0
+            self.rollbacks = 0
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    def factory() -> DummyConn:
+        c = DummyConn(len(created))
+        created.append(c)
+        return c
+
+    pool = PostgresConnectionPool(factory, max_size=2, acquire_timeout=0.2)
+    with pool.connection() as c1:
+        assert c1.idx == 0
+    with pool.connection() as c2:
+        assert c2.idx == 0
+    assert created[0].commits == 2
+
+    with pytest.raises(RuntimeError):
+        with pool.connection() as c3:
+            assert c3.idx == 0
+            raise RuntimeError("boom")
+    assert created[0].rollbacks == 1
+
+    # Saturate pool max_size=2 and ensure third acquire times out cleanly.
+    p1 = pool.acquire()
+    p2 = pool.acquire()
+    with pytest.raises(TimeoutError):
+        pool.acquire()
+    p1.close()
+    p2.close()
+    snap = pool.snapshot()
+    assert snap["created_total"] == 2
+    assert snap["timeouts_total"] == 1
+    assert snap["in_use"] == 0
+    pool.close_all()
+    assert all(c.closed for c in created)
+

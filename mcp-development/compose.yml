@@ -69,7 +69,7 @@ services:
       WORKER_COUNT: "1"
     secrets: [db_api_password, research_ingest_token, research_pseudonym_salt]
     depends_on: {db: {condition: service_healthy}, fetcher: {condition: service_healthy}, analyzer: {condition: service_healthy}, research-ingest: {condition: service_healthy}}
-    networks: [edge, data, fetchnet, researchnet]
+    networks: [edge, data, fetchnet, scannet, researchnet]
     healthcheck: *http-health
     cpus: 0.5
     mem_limit: 512m

@@ -62,6 +62,10 @@ def validate_startup_config(env: Mapping[str, str]) -> dict[str, Any]:
             errors.append("MCP_COMPAT_RESOURCE_URL must be an HTTPS URL when set.")
 
     if is_prod:
+        if env.get("MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV", "false").strip().lower() == "true":
+            errors.append("MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV is forbidden in hosted/production environments.")
+        if env.get("SUPABASE_JWKS_URL", "").strip():
+            errors.append("SUPABASE_JWKS_URL override is forbidden in hosted/production environments.")
         for var, expected in (
             ("GITHUB_API_BASE_URL", "https://api.github.com"),
             ("GITHUB_OAUTH_BASE_URL", "https://github.com"),

@@ -221,3 +221,16 @@ def test_fetcher_cleanup_and_symlink_blocking(tmp_path: Path, monkeypatch: pytes
     assert count == 1
     assert not link.exists()
 
+
+def test_fetcher_sample_endpoints_blocked_in_production(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ENCRYPP_ENV", "production")
+    monkeypatch.setattr(fetcher_app, "SAMPLES", tmp_path)
+    monkeypatch.setattr(fetcher_app, "WORK", tmp_path)
+    client = TestClient(fetcher_app.app)
+
+    assert client.get("/samples").status_code == 403
+    assert client.post("/copy-sample", json={"job_id": str(uuid4()), "sample": "python"}).status_code == 403
+
+

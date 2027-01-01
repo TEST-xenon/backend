@@ -1,0 +1,103 @@
+# Development-only Compose override for multi-user load, concurrency, and
+# atomic admission testing in Docker with a disposable JWKS identity provider.
+#
+# Uses an isolated port (127.0.0.1:18090) and keeps GITHUB_FETCH_ENABLED=false,
+# BILLING_ENABLED=false, GAP_FINDER_ENABLED=false, and RESEARCH_ENABLED=false.
+# Never deploy this file to production.
+
+services:
+  disposable-idp:
+    image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+    command: ["python", "/app/disposable-idp.py"]
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    pids_limit: 128
+    logging: {driver: local, options: {max-size: "10m", max-file: "3"}}
+    environment:
+      JWKS_FILE: /run/jwks/jwks.json
+    volumes:
+      - ./scripts/disposable-idp.py:/app/disposable-idp.py:ro
+      - ./secrets/load_test_jwks.json:/run/jwks/jwks.json:ro
+    networks: [edge]
+    cpus: 0.5
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    command: ["uvicorn", "mcp_api.app:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "2", "--no-access-log"]
+    environment:
+      ENCRYPP_ENV: local
+      MCP_HTTP_PATH: /mcp
+      MCP_ALLOWED_HOST: "mcp.encrypp.com"
+      MCP_COMPAT_HOSTS: "encrypp.com,127.0.0.1:18090"
+      MCP_RESOURCE_URL: "https://mcp.encrypp.com/mcp"
+      MCP_COMPAT_RESOURCE_URL: "https://encrypp.com/api/mcp"
+      MCP_AUTH_MODE: supabase
+      SUPABASE_PROJECT_URL: "https://disposable-idp.local"
+      SUPABASE_PUBLISHABLE_KEY: "sb_publishable_disposable_load_test"
+      SUPABASE_AUDIENCE: "https://mcp.encrypp.com/mcp"
+      SUPABASE_JWKS_URL: "http://disposable-idp:8080/.well-known/jwks.json"
+      MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV: "true"
+      MCP_DESKTOP_CLIENT_IDS: "desktop-load-test"
+      GITHUB_FETCH_ENABLED: "false"
+      GITHUB_EGRESS_FIREWALL_VERIFIED: "false"
+      BILLING_ENABLED: "false"
+      GAP_FINDER_ENABLED: "false"
+      RESEARCH_ENABLED: "false"
+      DB_POOL_MAX: "24"
+      WORKER_COUNT: "2"
+      MAX_PER_ACCOUNT_ACTIVE: "1"
+      MAX_PER_ACCOUNT_PENDING: "2"
+      MAX_TOTAL_PENDING: "50"
+      MAX_PER_ACCOUNT_DAILY_SCANS: "25"
+    depends_on:
+      disposable-idp: {condition: service_healthy}
+      db: {condition: service_healthy}
+      fetcher: {condition: service_healthy}
+      analyzer: {condition: service_healthy}
+      research-ingest: {condition: service_healthy}
+    pids_limit: 256
+    cpus: 2.0
+    mem_limit: 1g
+
+  worker:
+    environment:
+      ENCRYPP_ENV: local
+      MCP_ALLOWED_HOST: "mcp.encrypp.com"
+      MCP_COMPAT_HOSTS: "encrypp.com,127.0.0.1:18090"
+      MCP_RESOURCE_URL: "https://mcp.encrypp.com/mcp"
+      MCP_AUTH_MODE: supabase
+      SUPABASE_PROJECT_URL: "https://disposable-idp.local"
+      SUPABASE_PUBLISHABLE_KEY: "sb_publishable_disposable_load_test"
+      SUPABASE_AUDIENCE: "https://mcp.encrypp.com/mcp"
+      GITHUB_FETCH_ENABLED: "false"
+      GITHUB_EGRESS_FIREWALL_VERIFIED: "false"
+      GAP_FINDER_ENABLED: "false"
+      RESEARCH_ENABLED: "false"
+      DB_POOL_MAX: "8"
+      WORKER_COUNT: "2"
+      MAX_PER_ACCOUNT_ACTIVE: "1"
+      MAX_PER_ACCOUNT_PENDING: "2"
+      MAX_TOTAL_PENDING: "50"
+      MAX_PER_ACCOUNT_DAILY_SCANS: "25"
+    cpus: 1.0
+    mem_limit: 512m
+
+  analyzer:
+    cpus: 2.0
+    mem_limit: 3g
+    pids_limit: 128
+
+  local-proxy:
+    ports: !override ["127.0.0.1:18090:8080"]
+    pids_limit: 256
+    cpus: 0.5
+    mem_limit: 256m

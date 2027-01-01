@@ -1,5 +1,6 @@
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
+import threading
 from uuid import UUID
 import json
 import os
@@ -25,6 +26,12 @@ app = FastAPI(docs_url=None, redoc_url=None)
 WORK = Path(os.environ.get("WORK_ROOT", "/work"))
 SCANNER = os.environ.get("SCANNER", "/app/scanner")
 LOOKUP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/+:-]{0,63}$")
+_SUBPROCESS_SEM = threading.BoundedSemaphore(max(2, min(16, int(os.environ.get("ANALYZER_MAX_CONCURRENT_SUBPROCESSES", "6")))))
+_STATUS_LOCK = threading.Lock()
+_STATUS_CACHE: dict[str, dict] = {}
+_LOOKUP_LOCK = threading.Lock()
+_LOOKUP_CACHE: OrderedDict[tuple[str, str], dict] = OrderedDict()
+_MAX_LOOKUP_CACHE = 512
 SNIPPET_EXTENSIONS = {
     "python": ".py",
     "go": ".go",
@@ -61,9 +68,15 @@ class LookupRequest(BaseModel):
 
 def run_scanner(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run([SCANNER, "--offline", *args], capture_output=True,
-                              text=True, timeout=timeout, check=False,
-                              env={"PATH": "/usr/bin:/bin", "HOME": "/tmp"})
+        with _SUBPROCESS_SEM:
+            return subprocess.run(
+                [SCANNER, "--offline", *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "GOMAXPROCS": "2"},
+            )
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "scan_timed_out") from None
     except OSError:
@@ -79,6 +92,12 @@ def healthz() -> dict[str, str]:
 def lookup(req: LookupRequest) -> dict:
     if not LOOKUP.fullmatch(req.name):
         raise HTTPException(422, "invalid_input")
+    cache_key = (SCANNER, req.name)
+    with _LOOKUP_LOCK:
+        cached = _LOOKUP_CACHE.get(cache_key)
+        if cached is not None:
+            _LOOKUP_CACHE.move_to_end(cache_key)
+            return dict(cached)
     result = run_scanner(["knowledge", "show", req.name, "--json"], 10)
     if result.returncode not in (0, 1):
         raise HTTPException(500, "internal")
@@ -87,26 +106,49 @@ def lookup(req: LookupRequest) -> dict:
     except ValueError:
         raise HTTPException(500, "internal") from None
     if result.returncode == 1:
-        return {"found": False}
-    entity = value["entity"]
-    return {"found": True, "id": entity["id"], "type": entity["type"],
-            "quantum": value.get("effective_quantum"), "status": entity.get("status", []),
-            "parts": entity.get("parts", []), "replacements": value.get("replacements", []),
-            "policy": value.get("rules", []), "sources": entity.get("sources", [])}
+        payload: dict = {"found": False}
+    else:
+        entity = value["entity"]
+        payload = {
+            "found": True,
+            "id": entity["id"],
+            "type": entity["type"],
+            "quantum": value.get("effective_quantum"),
+            "status": entity.get("status", []),
+            "parts": entity.get("parts", []),
+            "replacements": value.get("replacements", []),
+            "policy": value.get("rules", []),
+            "sources": entity.get("sources", []),
+        }
+    with _LOOKUP_LOCK:
+        _LOOKUP_CACHE[cache_key] = payload
+        _LOOKUP_CACHE.move_to_end(cache_key)
+        while len(_LOOKUP_CACHE) > _MAX_LOOKUP_CACHE:
+            _LOOKUP_CACHE.popitem(last=False)
+    return dict(payload)
 
 
 @app.get("/data-status")
 def data_status() -> dict:
-    status = run_scanner(["data", "status", "--json"], 10)
-    version = run_scanner(["--version"], 10)
-    if status.returncode or version.returncode:
-        raise HTTPException(500, "internal")
-    try:
-        data = json.loads(status.stdout)
-    except ValueError:
-        raise HTTPException(500, "internal") from None
-    return {"scanner_version": version.stdout.strip(), "data_version": data.get("version"),
-            "service_version": "0.1.0"}
+    with _STATUS_LOCK:
+        cached = _STATUS_CACHE.get(SCANNER)
+        if cached is not None:
+            return dict(cached)
+        status = run_scanner(["data", "status", "--json"], 10)
+        version = run_scanner(["--version"], 10)
+        if status.returncode or version.returncode:
+            raise HTTPException(500, "internal")
+        try:
+            data = json.loads(status.stdout)
+        except ValueError:
+            raise HTTPException(500, "internal") from None
+        payload = {
+            "scanner_version": version.stdout.strip(),
+            "data_version": data.get("version"),
+            "service_version": "0.1.0",
+        }
+        _STATUS_CACHE[SCANNER] = payload
+        return dict(payload)
 
 
 def clean(value: str, limit: int = 1000) -> str:

@@ -27,13 +27,19 @@ DEFAULT_MAX_STALE_SECONDS = 86400
 DEFAULT_MAX_BODY_BYTES = 65_536
 DEFAULT_TIMEOUT_SECONDS = 5.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEV_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "disposable-idp"})
 
 
 class JWKSFetchError(Exception):
     """Raised when JWKS cannot be retrieved and no valid cached copy exists."""
 
 
-def _validate_url(url: str, *, allow_insecure_loopback: bool) -> None:
+def _validate_url(
+    url: str,
+    *,
+    allow_insecure_loopback: bool,
+    allow_insecure_local_hosts: bool = False,
+) -> None:
     if not isinstance(url, str) or not url or url.strip() != url:
         raise ValueError("JWKS URL must be a non-empty URL string")
     parsed = urlparse(url)
@@ -42,6 +48,8 @@ def _validate_url(url: str, *, allow_insecure_loopback: bool) -> None:
     if parsed.scheme == "https":
         return
     if allow_insecure_loopback and parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS:
+        return
+    if allow_insecure_local_hosts and parsed.scheme == "http" and parsed.hostname in _DEV_LOCAL_HOSTS:
         return
     raise ValueError("JWKS URL must use https://")
 
@@ -126,13 +134,18 @@ class JWKSCache:
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         allow_insecure_loopback: bool = False,
+        allow_insecure_local_hosts: bool = False,
         http_get: Callable[[str, float, int], dict[str, Any]] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if jwks_url is None and static_jwks is None:
             raise ValueError("Either jwks_url or static_jwks must be provided")
         if jwks_url is not None:
-            _validate_url(jwks_url, allow_insecure_loopback=allow_insecure_loopback)
+            _validate_url(
+                jwks_url,
+                allow_insecure_loopback=allow_insecure_loopback,
+                allow_insecure_local_hosts=allow_insecure_local_hosts,
+            )
         if ttl_seconds <= 0 or refresh_cooldown_seconds < 0 or max_stale_seconds < 0:
             raise ValueError("Cache durations must be valid non-negative values (ttl > 0)")
 

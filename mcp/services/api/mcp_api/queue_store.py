@@ -13,10 +13,20 @@ from datetime import datetime, timedelta, timezone
 import threading
 from typing import Any
 from uuid import UUID, uuid4
+import zlib
 
 
 ACTIVE_STATUSES = ("fetching", "analyzing")
 QUEUEABLE_STATUSES = ("queued", *ACTIVE_STATUSES)
+GLOBAL_HOSTED_ADMISSION_LOCK_KEY = 742001
+ACCOUNT_HOSTED_ADMISSION_LOCK_NS = 742002
+ACCOUNT_DESKTOP_ADMISSION_LOCK_NS = 742003
+
+
+def _account_lock_id(account_id: UUID | str) -> int:
+    # Deterministic signed 32-bit int matching across Postgres and Python processes.
+    raw = zlib.crc32(str(account_id).encode("ascii"))
+    return raw - 0x100000000 if raw >= 0x80000000 else raw
 
 
 @dataclass
@@ -268,6 +278,104 @@ class PostgresFairQueue:
     """Postgres-backed fair bounded queue using FOR UPDATE SKIP LOCKED."""
 
     @staticmethod
+    def admit_hosted_scan(
+        conn,
+        *,
+        account_id: UUID,
+        kind: str,
+        target: str,
+        commit_or_ref: str | None = None,
+        installation_id: int | None = None,
+        github_repo: str | None = None,
+        reservation_id: UUID | None = None,
+        max_daily_scans: int = 25,
+        max_per_account_pending: int = 2,
+        max_total_pending: int = 50,
+    ) -> tuple[UUID | None, int, str | None]:
+        """Atomically enforce daily, per-account, and global hosted scan limits.
+
+        Acquires transaction-scoped Postgres advisory locks in strict consistent
+        order (global lock -> per-account lock) so concurrent API workers/processes
+        cannot over-admit past ``max_total_pending`` or ``max_per_account_pending``.
+        Desktop local scans are excluded from all hosted limits here.
+        """
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (GLOBAL_HOSTED_ADMISSION_LOCK_KEY,))
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (ACCOUNT_HOSTED_ADMISSION_LOCK_NS, _account_lock_id(account_id)),
+        )
+        daily = conn.execute(
+            """SELECT count(*) AS n FROM mcp.scans
+                WHERE account_id=%s AND kind IN ('github', 'sample') AND created_at>=current_date""",
+            (account_id,),
+        ).fetchone()["n"]
+        if daily >= max_daily_scans:
+            return None, 0, "rate_limited"
+        acct_pending = conn.execute(
+            """SELECT count(*) AS n FROM mcp.scans
+                WHERE account_id=%s AND kind <> 'desktop'
+                  AND status IN ('queued','fetching','analyzing')""",
+            (account_id,),
+        ).fetchone()["n"]
+        if acct_pending >= max_per_account_pending:
+            return None, 0, "account_queue_full"
+        total_pending = conn.execute(
+            """SELECT count(*) AS n FROM mcp.scans
+                WHERE kind <> 'desktop' AND status IN ('queued','fetching','analyzing')"""
+        ).fetchone()["n"]
+        if total_pending >= max_total_pending:
+            return None, 0, "service_queue_full"
+        if kind == "github":
+            row = conn.execute(
+                """INSERT INTO mcp.scans
+                   (account_id, kind, target, commit, installation_id, github_repo, reservation_id)
+                   VALUES (%s, 'github', %s, %s, %s, %s, %s) RETURNING id""",
+                (account_id, target, commit_or_ref, installation_id, github_repo, reservation_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """INSERT INTO mcp.scans (account_id, kind, target, reservation_id)
+                   VALUES (%s, 'sample', %s, %s) RETURNING id""",
+                (account_id, target, reservation_id),
+            ).fetchone()
+        position = conn.execute(
+            "SELECT count(*) AS n FROM mcp.scans WHERE kind <> 'desktop' AND status='queued'"
+        ).fetchone()["n"]
+        return row["id"], int(position), None
+
+    @staticmethod
+    def admit_desktop_scan(
+        conn,
+        *,
+        account_id: UUID,
+        device_id: UUID,
+        folder_id: str,
+        max_per_account_pending: int = 2,
+    ) -> tuple[UUID | None, str | None]:
+        """Atomically enqueue a desktop local scan without consuming cloud daily quota."""
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (ACCOUNT_DESKTOP_ADMISSION_LOCK_NS, _account_lock_id(account_id)),
+        )
+        pending = conn.execute(
+            """SELECT count(*) AS n FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id
+               WHERE s.account_id=%s AND s.status IN ('queued','analyzing')""",
+            (account_id,),
+        ).fetchone()["n"]
+        if pending >= max_per_account_pending:
+            return None, "account_queue_full"
+        scan = conn.execute(
+            """INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)
+               VALUES (%s,'desktop',%s,'queued',1) RETURNING id""",
+            (account_id, folder_id),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO mcp.desktop_jobs (scan_id,device_id,folder_id) VALUES (%s,%s,%s)",
+            (scan["id"], device_id, folder_id),
+        )
+        return scan["id"], None
+
+    @staticmethod
     def acquire_next(
         conn,
         *,
@@ -279,7 +387,7 @@ class PostgresFairQueue:
             """WITH active_counts AS (
                    SELECT account_id, count(*) AS active_n
                      FROM mcp.scans
-                    WHERE status IN ('fetching', 'analyzing')
+                    WHERE kind <> 'desktop' AND status IN ('fetching', 'analyzing')
                     GROUP BY account_id
                )
                SELECT s.id, s.account_id, s.kind, s.target, s.attempts, s.max_attempts,

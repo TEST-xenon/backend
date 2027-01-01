@@ -95,6 +95,7 @@ services:
       RESEARCH_PSEUDONYM_SALT_FILE: /run/secrets/research_pseudonym_salt
       METRICS_TOKEN_FILE: /run/secrets/metrics_token
       # Configuration bounds (not benchmarked capacity claims; distinct from connected user count):
+      DB_POOL_MAX: "24"
       WORKER_COUNT: "2"
       MAX_PER_ACCOUNT_ACTIVE: "1"
       MAX_PER_ACCOUNT_PENDING: "2"
@@ -115,7 +116,7 @@ services:
       db: {condition: service_healthy}
       fetcher: {condition: service_healthy}
       analyzer: {condition: service_healthy}
-    networks: [edge, data, fetchnet, researchnet]
+    networks: [edge, data, fetchnet, scannet, researchnet]
     cpus: 1.0
     mem_limit: 1g
     healthcheck:
@@ -158,6 +159,7 @@ services:
       RESEARCH_INGEST_URL: http://research-ingest:8080
       RESEARCH_INGEST_TOKEN_FILE: /run/secrets/research_ingest_token
       RESEARCH_PSEUDONYM_SALT_FILE: /run/secrets/research_pseudonym_salt
+      DB_POOL_MAX: "8"
       WORKER_COUNT: "2"
       MAX_PER_ACCOUNT_ACTIVE: "1"
       MAX_PER_ACCOUNT_PENDING: "2"

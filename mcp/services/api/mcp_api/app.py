@@ -30,6 +30,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from mcp_api.token_errors import InvalidTokenError
+from mcp_api.db_pool import PostgresConnectionPool
 from mcp_api.billing import (
     BillingError,
     StripeBillingService,
@@ -114,12 +115,30 @@ MAX_PER_ACCOUNT_PENDING = max(1, min(20, int(os.environ.get("MAX_PER_ACCOUNT_PEN
 MAX_PER_ACCOUNT_DAILY_SCANS = max(1, min(500, int(os.environ.get("MAX_PER_ACCOUNT_DAILY_SCANS", "25"))))
 DEFAULT_DAILY_SAMPLE_LIMIT = MAX_PER_ACCOUNT_DAILY_SCANS
 
+DB_POOL_MAX = max(4, min(128, int(os.environ.get("DB_POOL_MAX", "24"))))
+DB_POOL_ACQUIRE_TIMEOUT = max(1.0, min(30.0, float(os.environ.get("DB_POOL_ACQUIRE_TIMEOUT", "5.0"))))
+_MAX_RATE_TRACKED_KEYS = 4096
+
 account_context: ContextVar[str | None] = ContextVar("account", default=None)
+_rate_lock = threading.Lock()
 calls: dict[str, deque[float]] = defaultdict(deque)
 bad_keys: dict[str, deque[float]] = defaultdict(deque)
+_db_pool_lock = threading.Lock()
+_db_pool: PostgresConnectionPool | None = None
 
 
-def _default_db():
+def _is_production_env() -> bool:
+    return os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging")
+
+
+def _allow_sample_fixture_in_dev() -> bool:
+    return (
+        not _is_production_env()
+        and os.environ.get("MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV", "").strip().lower() == "true"
+    )
+
+
+def _open_raw_db():
     password = Path("/run/secrets/db_api_password").read_text(encoding="ascii").strip()
     return psycopg.connect(
         host=DB_HOST,
@@ -128,7 +147,62 @@ def _default_db():
         password=password,
         row_factory=dict_row,
         connect_timeout=5,
+        options="-c statement_timeout=10000 -c lock_timeout=3000",
     )
+
+
+def _get_default_db_pool() -> PostgresConnectionPool:
+    global _db_pool
+    pool = _db_pool
+    if pool is None:
+        with _db_pool_lock:
+            pool = _db_pool
+            if pool is None:
+                pool = PostgresConnectionPool(
+                    _open_raw_db,
+                    max_size=DB_POOL_MAX,
+                    acquire_timeout=DB_POOL_ACQUIRE_TIMEOUT,
+                )
+                _db_pool = pool
+    return pool
+
+
+def _default_db():
+    return _get_default_db_pool().acquire()
+
+
+def close_default_db_pool() -> None:
+    global _db_pool
+    with _db_pool_lock:
+        pool = _db_pool
+        _db_pool = None
+    if pool is not None:
+        pool.close_all()
+
+
+def _record_rate_window(
+    buckets: dict[str, deque[float]],
+    key: str,
+    *,
+    now: float,
+    limit: int,
+    window: float = 60.0,
+) -> bool:
+    """Thread-safe bounded sliding-window rate check. Returns True if allowed."""
+    with _rate_lock:
+        if len(buckets) >= _MAX_RATE_TRACKED_KEYS and key not in buckets:
+            stale = [k for k, dq in buckets.items() if not dq or dq[-1] < now - window]
+            for k in stale:
+                buckets.pop(k, None)
+            while len(buckets) >= _MAX_RATE_TRACKED_KEYS:
+                buckets.pop(next(iter(buckets)), None)
+        recent = buckets[key]
+        while recent and recent[0] < now - window:
+            recent.popleft()
+        if len(recent) >= limit:
+            return False
+        recent.append(now)
+        return True
 
 
 class _RuntimeState:
@@ -167,8 +241,19 @@ class _RuntimeState:
         if not project_url:
             return
         issuer = f"{project_url}/auth/v1"
-        jwks_url = f"{issuer}/.well-known/jwks.json"
-        self.jwks_cache = JWKSCache(jwks_url=jwks_url, ttl_seconds=600, max_stale_seconds=600)
+        explicit_jwks = os.environ.get("SUPABASE_JWKS_URL", "").strip()
+        if explicit_jwks and not _is_production_env():
+            jwks_url = explicit_jwks
+            allow_insecure = True
+        else:
+            jwks_url = f"{issuer}/.well-known/jwks.json"
+            allow_insecure = False
+        self.jwks_cache = JWKSCache(
+            jwks_url=jwks_url,
+            ttl_seconds=600,
+            max_stale_seconds=600,
+            allow_insecure_local_hosts=allow_insecure,
+        )
         self.supabase_binder = SupabaseAccountBinder(
             issuer=issuer,
             audience=self.supabase_audiences,
@@ -442,10 +527,7 @@ def execute(tool: str, operation, params: dict | None = None):
         log_activity(who, tool, "insufficient_scope", 0, scope_error, in_bytes, scan_kind)
         return scope_error
     now = monotonic()
-    recent = calls[who]
-    while recent and recent[0] < now - 60:
-        recent.popleft()
-    if len(recent) >= 60:
+    if not _record_rate_window(calls, who, now=now, limit=60):
         answer = {
             "error": {
                 "code": "rate_limited",
@@ -455,12 +537,11 @@ def execute(tool: str, operation, params: dict | None = None):
         }
         log_activity(who, tool, "rate_limited", 0, answer, in_bytes, scan_kind)
         return answer
-    recent.append(now)
     started = monotonic()
     try:
         answer = operation(who)
         outcome = "ok" if "error" not in answer else answer["error"]["code"]
-    except (ValueError, KeyError, httpx.HTTPError, psycopg.Error):
+    except (ValueError, KeyError, httpx.HTTPError, psycopg.Error, TimeoutError):
         answer = {"error": {"code": "internal", "message": "The service could not complete this call."}}
         outcome = "internal"
     log_activity(who, tool, outcome, monotonic() - started, answer, in_bytes, scan_kind)
@@ -746,27 +827,17 @@ def start_local_scan(folder_id: str) -> dict:
             ).fetchone()
             if folder is None:
                 return {"error": {"code": "desktop_offline", "message": "No paired online scanner has that folder ID."}}
-            quota_error = _enforce_free_daily_quota(conn, UUID(who))
-            if quota_error is not None:
-                return quota_error
-            pending = conn.execute(
-                """SELECT count(*) AS n FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id
-                   WHERE s.account_id=%s AND s.status IN ('queued','analyzing')""",
-                (UUID(who),),
-            ).fetchone()["n"]
-            if pending >= MAX_PER_ACCOUNT_PENDING:
+            scan_id, reject_reason = PostgresFairQueue.admit_desktop_scan(
+                conn,
+                account_id=UUID(who),
+                device_id=folder["device_id"],
+                folder_id=folder_id,
+                max_per_account_pending=MAX_PER_ACCOUNT_PENDING,
+            )
+            if reject_reason is not None:
                 _state.scan_metrics["saturation_rejections_total"] += 1
                 return {"error": {"code": "queue_full", "message": "Account local scan queue is full."}}
-            scan = conn.execute(
-                """INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)
-                   VALUES (%s,'desktop',%s,'queued',1) RETURNING id""",
-                (UUID(who), folder_id),
-            ).fetchone()
-            conn.execute(
-                "INSERT INTO mcp.desktop_jobs (scan_id,device_id,folder_id) VALUES (%s,%s,%s)",
-                (scan["id"], folder["device_id"], folder_id),
-            )
-        return {"scan_id": str(scan["id"]), "status": "queued"}
+        return {"scan_id": str(scan_id), "status": "queued"}
     return execute("start_local_scan", run, {"folder_id": folder_id})
 
 
@@ -784,9 +855,9 @@ def _cleanup_job_checkout(job_id: UUID | str) -> None:
 
 
 def _enforce_free_daily_quota(conn, acct_uuid: UUID) -> dict[str, Any] | None:
-    """Apply daily scan limits across all scan kinds without requiring billing."""
+    """Apply daily scan limits across hosted server scan kinds (excluding local desktop scans)."""
     daily = conn.execute(
-        "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND created_at>=current_date",
+        "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND kind IN ('github', 'sample') AND created_at>=current_date",
         (acct_uuid,),
     ).fetchone()["n"]
     if daily >= MAX_PER_ACCOUNT_DAILY_SCANS:
@@ -795,10 +866,39 @@ def _enforce_free_daily_quota(conn, acct_uuid: UUID) -> dict[str, Any] | None:
     return None
 
 
-def _enforce_sample_quota(conn, acct_uuid: UUID) -> tuple[UUID | None, int, dict[str, Any] | None]:
-    """Apply resource limits without requiring a paid subscription for MCP tools."""
-    quota_error = _enforce_free_daily_quota(conn, acct_uuid)
-    return None, MAX_PER_ACCOUNT_PENDING, quota_error
+def _admit_hosted_or_error(
+    conn,
+    *,
+    acct_uuid: UUID,
+    kind: str,
+    target: str,
+    commit_or_ref: str | None = None,
+    installation_id: int | None = None,
+    github_repo: str | None = None,
+) -> tuple[dict[str, Any], None] | tuple[None, dict[str, Any]]:
+    scan_id, position, reject_reason = PostgresFairQueue.admit_hosted_scan(
+        conn,
+        account_id=acct_uuid,
+        kind=kind,
+        target=target,
+        commit_or_ref=commit_or_ref,
+        installation_id=installation_id,
+        github_repo=github_repo,
+        reservation_id=None,
+        max_daily_scans=MAX_PER_ACCOUNT_DAILY_SCANS,
+        max_per_account_pending=MAX_PER_ACCOUNT_PENDING,
+        max_total_pending=MAX_TOTAL_PENDING,
+    )
+    if reject_reason == "rate_limited":
+        _state.scan_metrics["daily_quota_rejections_total"] += 1
+        return None, {"error": {"code": "rate_limited", "message": "Daily scan limit reached."}}
+    if reject_reason == "account_queue_full":
+        _state.scan_metrics["saturation_rejections_total"] += 1
+        return None, {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
+    if reject_reason == "service_queue_full":
+        _state.scan_metrics["saturation_rejections_total"] += 1
+        return None, {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
+    return {"scan_id": str(scan_id), "status": "queued", "position": position}, None
 
 
 @server.tool(annotations=WRITE, structured_output=True)
@@ -810,7 +910,7 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
             return {"error": {"code": "invalid_input", "message": "The scan target is invalid."}}
 
         if target.startswith("sample:"):
-            if _state.auth_mode == "supabase":
+            if _is_production_env() or (_state.auth_mode == "supabase" and not _allow_sample_fixture_in_dev()):
                 return {"error": {"code": "invalid_input", "message": "Hosted scanning accepts only validated GitHub repositories."}}
             if installation_id is not None or ref:
                 return {"error": {"code": "invalid_input", "message": "Sample scans do not accept installation_id or ref."}}
@@ -822,31 +922,13 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
             if sample not in sample_list.json().get("samples", []):
                 return {"error": {"code": "not_found", "message": "Sample not found."}}
             with db() as conn:
-                reservation_id, max_queued, quota_error = _enforce_sample_quota(conn, acct_uuid)
-                if quota_error is not None:
-                    return quota_error
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')",
-                    (acct_uuid,),
-                ).fetchone()["n"] >= max_queued:
-                    _state.scan_metrics["saturation_rejections_total"] += 1
-                    if reservation_id is not None:
-                        PostgresUsageLedger.release(conn, reservation_id=reservation_id)
-                    return {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"
-                ).fetchone()["n"] >= MAX_TOTAL_PENDING:
-                    _state.scan_metrics["saturation_rejections_total"] += 1
-                    if reservation_id is not None:
-                        PostgresUsageLedger.release(conn, reservation_id=reservation_id)
-                    return {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
-                row = conn.execute(
-                    """INSERT INTO mcp.scans (account_id, kind, target, reservation_id)
-                       VALUES (%s, 'sample', %s, %s) RETURNING id""",
-                    (acct_uuid, target, reservation_id),
-                ).fetchone()
-                position = conn.execute("SELECT count(*) AS n FROM mcp.scans WHERE status='queued'").fetchone()["n"]
-            return {"scan_id": str(row["id"]), "status": "queued", "position": position}
+                accepted, rejected = _admit_hosted_or_error(
+                    conn,
+                    acct_uuid=acct_uuid,
+                    kind="sample",
+                    target=target,
+                )
+            return rejected if rejected is not None else accepted
 
         if target.startswith("https://"):
             if not _state.github_fetch_enabled:
@@ -890,32 +972,26 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
 
             repo_slug = f"{parsed.owner}/{parsed.repo}"
             with db() as conn:
-                quota_error = _enforce_free_daily_quota(conn, acct_uuid)
-                if quota_error is not None:
-                    return quota_error
-                reservation_id = None
-                max_queued = MAX_PER_ACCOUNT_PENDING
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')",
-                    (acct_uuid,),
-                ).fetchone()["n"] >= max_queued:
-                    _state.scan_metrics["saturation_rejections_total"] += 1
-                    return {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"
-                ).fetchone()["n"] >= MAX_TOTAL_PENDING:
-                    _state.scan_metrics["saturation_rejections_total"] += 1
-                    return {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
-                row = conn.execute(
-                    """INSERT INTO mcp.scans
-                       (account_id, kind, target, commit, installation_id, github_repo, reservation_id)
-                       VALUES (%s, 'github', %s, %s, %s, %s, %s) RETURNING id""",
-                    (acct_uuid, parsed.canonical_url, validated_ref or None, installation_id, repo_slug, reservation_id),
-                ).fetchone()
-                position = conn.execute("SELECT count(*) AS n FROM mcp.scans WHERE status='queued'").fetchone()["n"]
-            return {"scan_id": str(row["id"]), "status": "queued", "position": position}
+                accepted, rejected = _admit_hosted_or_error(
+                    conn,
+                    acct_uuid=acct_uuid,
+                    kind="github",
+                    target=parsed.canonical_url,
+                    commit_or_ref=validated_ref or None,
+                    installation_id=installation_id,
+                    github_repo=repo_slug,
+                )
+            return rejected if rejected is not None else accepted
 
-        return {"error": {"code": "invalid_input", "message": "Target must be a validated https://github.com/ URL." if _state.auth_mode == "supabase" else "Target must be sample:<name> or a validated https://github.com/ URL."}}
+        sample_allowed = _allow_sample_fixture_in_dev() or _state.auth_mode != "supabase"
+        return {
+            "error": {
+                "code": "invalid_input",
+                "message": "Target must be sample:<name> or a validated https://github.com/ URL."
+                if sample_allowed
+                else "Target must be a validated https://github.com/ URL.",
+            }
+        }
 
     return execute("start_scan", run, {"target": target, "installation_id": installation_id, "ref": ref})
 
@@ -927,6 +1003,7 @@ def get_scan(scan_id: str, wait_seconds: int = 0) -> dict:
         if not 0 <= wait_seconds <= 20:
             return {"error": {"code": "invalid_input", "message": "wait_seconds must be between 0 and 20."}}
         end = monotonic() + wait_seconds
+        sleep_step = 0.5
         while True:
             with db() as conn:
                 row = owned_scan(conn, who, scan_id)
@@ -939,7 +1016,8 @@ def get_scan(scan_id: str, wait_seconds: int = 0) -> dict:
                 answer = scan_view(row, result)
             if row["status"] in ("done", "failed", "canceled") or monotonic() >= end:
                 return answer
-            time.sleep(min(0.5, max(0, end - monotonic())))
+            time.sleep(min(sleep_step, max(0.0, end - monotonic())))
+            sleep_step = min(2.0, sleep_step * 2.0)
     return execute("get_scan", run, {"scan_id": scan_id, "wait_seconds": wait_seconds})
 
 
@@ -1770,6 +1848,7 @@ async def lifespan(_app: FastAPI):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+    close_default_db_pool()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -1846,12 +1925,13 @@ async def guard(request: Request, call_next):
             request_path=request.url.path,
         )
         if principal is None:
-            now = monotonic()
-            recent = bad_keys[request.client.host if request.client else "unknown"]
-            while recent and recent[0] < now - 60:
-                recent.popleft()
-            recent.append(now)
-            if len(recent) > 10:
+            allowed_bad = _record_rate_window(
+                bad_keys,
+                request.client.host if request.client else "unknown",
+                now=monotonic(),
+                limit=10,
+            )
+            if not allowed_bad:
                 await asyncio.sleep(1)
             error_code = "insufficient_scope" if status_code == 403 else "not_authorized"
             return JSONResponse({"error": error_code}, status_code=status_code, headers=headers)
@@ -2115,6 +2195,19 @@ def metrics(request: Request):
     }
     if _state.jwks_cache is not None:
         snap["jwks"] = _state.jwks_cache.status_snapshot()
+    now_mono = monotonic()
+    with _rate_lock:
+        active_60s = sum(1 for dq in calls.values() if dq and dq[-1] >= now_mono - 60.0)
+        tracked_keys = len(calls)
+        bad_60s = sum(1 for dq in bad_keys.values() if dq and dq[-1] >= now_mono - 60.0)
+        pool_ref = _db_pool
+    snap["db_pool"] = pool_ref.snapshot() if pool_ref is not None else None
+    snap["rate_limiter"] = {
+        "active_accounts_last_60s": active_60s,
+        "tracked_account_buckets": tracked_keys,
+        "tracked_max_keys": _MAX_RATE_TRACKED_KEYS,
+        "bad_auth_sources_last_60s": bad_60s,
+    }
     return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
 

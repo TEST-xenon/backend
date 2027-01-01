@@ -14,6 +14,7 @@ from mcp_api.app import (
     WORKER_COUNT,
     _state,
     audit_log,
+    close_default_db_pool,
     recover_interrupted_scans,
     validate_startup_config,
     worker,
@@ -35,7 +36,10 @@ async def run_worker() -> None:
         except (NotImplementedError, RuntimeError):
             pass
     tasks = [asyncio.create_task(worker(i, shutdown_event)) for i in range(WORKER_COUNT)]
-    await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        close_default_db_pool()
 
 
 def main() -> None:

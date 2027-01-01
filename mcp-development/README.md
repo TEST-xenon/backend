@@ -133,6 +133,22 @@ To mint an additional disposable invitation:
 docker compose -f compose.yml --profile admin run --rm admin python /app/admin.py invite "dev tester"
 ```
 
+## 1,000-user load & atomic admission harness
+
+`compose.load-test.yml`, `scripts/disposable-idp.py`, and
+`scripts/load-test-1000.py` run a local-only multi-user load, atomic burst,
+and local-scan boundary benchmark on `127.0.0.1:18090` using a simulated
+disposable RS256 JWKS server (zero real Supabase or GitHub credentials,
+`GITHUB_FETCH_ENABLED=false`). This tests the Docker MCP protocol endpoint
+(`/mcp` and `/api/mcp`), never the static `encrypp.com/mcp` guide page.
+
+```powershell
+..\.venv\Scripts\python.exe scripts\load-test-1000.py --prepare-jwks
+docker compose -p mcp-load-test -f compose.yml -f compose.load-test.yml up -d --build
+..\.venv\Scripts\python.exe scripts\load-test-1000.py --project mcp-load-test
+docker compose -p mcp-load-test -f compose.yml -f compose.load-test.yml down -v
+```
+
 ## Cleanup
 
 Stop containers and remove the local Postgres volume:

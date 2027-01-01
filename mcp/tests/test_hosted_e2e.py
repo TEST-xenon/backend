@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from uuid import UUID, uuid4
@@ -82,13 +83,18 @@ class FakeConn:
         self._db = db
 
     def __enter__(self):
+        self._db._lock.acquire()
         return self
 
     def __exit__(self, *_):
+        self._db._lock.release()
         return False
 
     def execute(self, sql: str, params=()):
         q = " ".join(sql.split())
+
+        if q.startswith("SELECT pg_advisory_xact_lock"):
+            return FakeCursorResult([])
 
         if q.startswith("SELECT id FROM mcp.accounts WHERE id=%s FOR UPDATE"):
             aid = str(params[0])
@@ -160,9 +166,27 @@ class FakeConn:
                 rec["settled_amount"] = 0
             return FakeCursorResult()
 
+        if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND kind IN ('github', 'sample') AND created_at>=current_date"):
+            aid = str(params[0])
+            n = sum(
+                1
+                for s in self._db.scans.values()
+                if str(s["account_id"]) == aid and s["kind"] in ("github", "sample")
+            )
+            return FakeCursorResult([{"n": n}])
+
         if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND created_at>=current_date"):
             aid = str(params[0])
             n = sum(1 for s in self._db.scans.values() if str(s["account_id"]) == aid)
+            return FakeCursorResult([{"n": n}])
+
+        if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND kind <> 'desktop' AND status IN ('queued','fetching','analyzing')"):
+            aid = str(params[0])
+            n = sum(
+                1
+                for s in self._db.scans.values()
+                if str(s["account_id"]) == aid and s["kind"] != "desktop" and s["status"] in ("queued", "fetching", "analyzing")
+            )
             return FakeCursorResult([{"n": n}])
 
         if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')"):
@@ -170,13 +194,83 @@ class FakeConn:
             n = sum(1 for s in self._db.scans.values() if str(s["account_id"]) == aid and s["status"] in ("queued", "fetching", "analyzing"))
             return FakeCursorResult([{"n": n}])
 
+        if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE kind <> 'desktop' AND status IN ('queued','fetching','analyzing')"):
+            n = sum(1 for s in self._db.scans.values() if s["kind"] != "desktop" and s["status"] in ("queued", "fetching", "analyzing"))
+            return FakeCursorResult([{"n": n}])
+
         if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"):
             n = sum(1 for s in self._db.scans.values() if s["status"] in ("queued", "fetching", "analyzing"))
+            return FakeCursorResult([{"n": n}])
+
+        if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE kind <> 'desktop' AND status='queued'"):
+            n = sum(1 for s in self._db.scans.values() if s["kind"] != "desktop" and s["status"] == "queued")
             return FakeCursorResult([{"n": n}])
 
         if q.startswith("SELECT count(*) AS n FROM mcp.scans WHERE status='queued'"):
             n = sum(1 for s in self._db.scans.values() if s["status"] == "queued")
             return FakeCursorResult([{"n": n}])
+
+        if q.startswith("SELECT f.device_id FROM mcp.desktop_folders f"):
+            aid, folder_id = str(params[0]), str(params[1])
+            now = datetime.now(timezone.utc)
+            matching = []
+            for folder in self._db.desktop_folders:
+                if folder["folder_id"] != folder_id:
+                    continue
+                dev = self._db.desktop_devices.get(str(folder["device_id"]))
+                if (
+                    dev
+                    and str(dev["account_id"]) == aid
+                    and dev.get("revoked_at") is None
+                    and dev["token_expires_at"] > now
+                    and dev["last_seen_at"] > now - timedelta(minutes=2)
+                ):
+                    matching.append(dev)
+            if not matching:
+                return FakeCursorResult([])
+            matching.sort(key=lambda d: d["last_seen_at"], reverse=True)
+            return FakeCursorResult([{"device_id": matching[0]["id"]}])
+
+        if q.startswith("SELECT count(*) AS n FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id WHERE s.account_id=%s AND s.status IN ('queued','analyzing')"):
+            aid = str(params[0])
+            n = sum(
+                1
+                for j in self._db.desktop_jobs.values()
+                if str(self._db.scans.get(str(j["scan_id"]), {}).get("account_id")) == aid
+                and self._db.scans[str(j["scan_id"])]["status"] in ("queued", "analyzing")
+            )
+            return FakeCursorResult([{"n": n}])
+
+        if q.startswith("INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)"):
+            sid = uuid4()
+            rec = {
+                "id": sid,
+                "account_id": params[0],
+                "kind": "desktop",
+                "target": params[1],
+                "commit": None,
+                "status": "queued",
+                "error_code": None,
+                "priority": 0,
+                "attempts": 0,
+                "max_attempts": 1,
+                "lease_owner": None,
+                "lease_expires_at": None,
+                "heartbeat_at": None,
+                "cancel_requested_at": None,
+                "installation_id": None,
+                "github_repo": None,
+                "reservation_id": None,
+                "created_at": datetime.now(timezone.utc),
+                "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            }
+            self._db.scans[str(sid)] = rec
+            return FakeCursorResult([{"id": sid}])
+
+        if q.startswith("INSERT INTO mcp.desktop_jobs (scan_id,device_id,folder_id)"):
+            sid = params[0]
+            self._db.desktop_jobs[str(sid)] = {"scan_id": sid, "device_id": params[1], "folder_id": params[2]}
+            return FakeCursorResult()
 
         if q.startswith("INSERT INTO mcp.scans (account_id, kind, target, reservation_id)"):
             sid = uuid4()
@@ -287,6 +381,7 @@ class FakeConn:
             candidates = [
                 s for s in self._db.scans.values()
                 if s["status"] == "queued"
+                and s["kind"] != "desktop"
                 and s["cancel_requested_at"] is None
                 and active_counts.get(str(s["account_id"]), 0) < max_active
             ]
@@ -415,12 +510,16 @@ class FakeConn:
 
 class FakeDB:
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.accounts: dict[str, dict[str, Any]] = {}
         self.entitlements: dict[str, dict[str, Any]] = {}
         self.reservations: dict[str, dict[str, Any]] = {}
         self.scans: dict[str, dict[str, Any]] = {}
         self.results: dict[str, dict[str, Any]] = {}
         self.activity: list[dict[str, Any]] = []
+        self.desktop_devices: dict[str, dict[str, Any]] = {}
+        self.desktop_folders: list[dict[str, Any]] = []
+        self.desktop_jobs: dict[str, dict[str, Any]] = {}
 
     def __call__(self):
         return FakeConn(self)
@@ -955,4 +1054,124 @@ def test_dual_host_routing_browser_desktop_block_saturation_and_cleanup(hosted_e
 
 def _state_counter_at_least(minimum: int) -> bool:
     return int(api_app._state.scan_metrics["saturation_rejections_total"]) >= minimum
+
+
+def test_desktop_local_scans_do_not_consume_cloud_daily_quota(hosted_env, monkeypatch):
+    db = hosted_env["db"]
+    acct_a = hosted_env["acct_a"]
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+    monkeypatch.setenv("MCP_DESKTOP_CLIENT_IDS", "desktop-approved")
+    monkeypatch.setattr(api_app, "MAX_PER_ACCOUNT_DAILY_SCANS", 25)
+    api_app.configure_runtime(github_fetch_enabled=True)
+
+    dev_id = uuid4()
+    db.desktop_devices[str(dev_id)] = {
+        "id": dev_id,
+        "account_id": UUID(acct_a),
+        "revoked_at": None,
+        "token_expires_at": datetime.now(timezone.utc) + timedelta(hours=12),
+        "last_seen_at": datetime.now(timezone.utc),
+    }
+    db.desktop_folders.append({"device_id": dev_id, "folder_id": "local_repo"})
+
+    from mcp_api.oauth_metadata import AuthenticatedAccount
+
+    for _ in range(30):
+        prin_tok = api_app.principal_context.set(AuthenticatedAccount(acct_a, "supabase", ro_rw, "desktop-approved"))
+        acct_tok = api_app.account_context.set(acct_a)
+        try:
+            started = api_app.start_local_scan("local_repo")
+        finally:
+            api_app.account_context.reset(acct_tok)
+            api_app.principal_context.reset(prin_tok)
+        assert "scan_id" in started, f"Unexpected local scan failure after >25 runs: {started}"
+        db.scans[started["scan_id"]]["status"] = "done"
+
+    # Cloud hosted daily allowance (25) must remain completely untouched after 30 desktop scans.
+    hosted_res = _call_as(acct_a, ro_rw, api_app.start_scan, "https://github.com/acme/secret-repo", installation_id=42)
+    assert "scan_id" in hosted_res
+
+
+def test_atomic_admission_multi_account_and_single_account_bursts(hosted_env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = hosted_env["db"]
+    api_app.configure_runtime(github_fetch_enabled=True)
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+
+    # 1) Multi-account simultaneous burst: 25 distinct accounts submit at once against global bound=10.
+    monkeypatch.setattr(api_app, "MAX_TOTAL_PENDING", 10)
+    monkeypatch.setattr(api_app, "MAX_PER_ACCOUNT_PENDING", 2)
+    monkeypatch.setattr(api_app, "MAX_PER_ACCOUNT_DAILY_SCANS", 25)
+    accounts = [db.seed_account() for _ in range(25)]
+    for aid in accounts:
+        hosted_env["grants"].grants[(aid, 42, "acme", "secret-repo")] = InstallationGrant(
+            account_id=aid,
+            installation_id=42,
+            status="active",
+            permissions={"contents": "read", "metadata": "read"},
+            repo_granted=True,
+            last_verified_at=datetime.now(timezone.utc),
+        )
+
+    def submit_once(aid: str) -> dict[str, Any]:
+        return _call_as(aid, ro_rw, api_app.start_scan, "https://github.com/acme/secret-repo", installation_id=42)
+
+    with ThreadPoolExecutor(max_workers=25) as pool:
+        multi_results = list(pool.map(submit_once, accounts))
+
+    accepted = [r for r in multi_results if "scan_id" in r]
+    rejected = [r for r in multi_results if r.get("error", {}).get("code") == "queue_full"]
+    stored_pending = sum(
+        1 for s in db.scans.values() if s["kind"] != "desktop" and s["status"] in ("queued", "fetching", "analyzing")
+    )
+    assert len(accepted) == 10
+    assert len(rejected) == 15
+    assert stored_pending == 10
+
+    # Clear queue, then 2) Single-account simultaneous burst: 8 calls for 1 account against per-account bound=2.
+    db.scans.clear()
+    monkeypatch.setattr(api_app, "MAX_TOTAL_PENDING", 50)
+    monkeypatch.setattr(api_app, "MAX_PER_ACCOUNT_PENDING", 2)
+    single_acct = accounts[0]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        single_results = list(pool.map(lambda _: submit_once(single_acct), range(8)))
+
+    s_accepted = [r for r in single_results if "scan_id" in r]
+    s_rejected = [r for r in single_results if r.get("error", {}).get("code") == "queue_full"]
+    assert len(s_accepted) == 2
+    assert len(s_rejected) == 6
+    assert sum(1 for s in db.scans.values() if str(s["account_id"]) == single_acct and s["status"] in ("queued", "fetching", "analyzing")) == 2
+
+
+def test_dev_sample_fixture_and_jwks_override_fail_closed_in_production(hosted_env, monkeypatch):
+    from mcp_api.config_validation import validate_startup_config
+
+    monkeypatch.setenv("ENCRYPP_ENV", "production")
+    monkeypatch.setenv("MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV", "true")
+    monkeypatch.setenv("SUPABASE_JWKS_URL", "http://disposable-idp:8080/.well-known/jwks.json")
+
+    res = validate_startup_config(
+        {
+            "ENCRYPP_ENV": "production",
+            "MCP_AUTH_MODE": "supabase",
+            "MCP_ALLOWED_HOST": "mcp.encrypp.com",
+            "MCP_RESOURCE_URL": "https://mcp.encrypp.com/mcp",
+            "SUPABASE_PROJECT_URL": "https://abc.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_demo_key",
+            "SUPABASE_AUDIENCE": "https://mcp.encrypp.com/mcp",
+            "MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV": "true",
+            "SUPABASE_JWKS_URL": "http://disposable-idp:8080/.well-known/jwks.json",
+        }
+    )
+    assert res["ok"] is False
+    joined = " | ".join(res["errors"])
+    assert "MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV" in joined
+    assert "SUPABASE_JWKS_URL" in joined
+
+    acct_a = hosted_env["acct_a"]
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+    denied = _call_as(acct_a, ro_rw, api_app.start_scan, "sample:python")
+    assert denied["error"]["code"] == "invalid_input"
+
 

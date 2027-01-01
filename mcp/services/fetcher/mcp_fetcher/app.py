@@ -128,11 +128,15 @@ def healthz() -> dict[str, object]:
 
 @app.get("/samples")
 def samples() -> dict[str, list[str]]:
+    if os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging"):
+        raise HTTPException(403, "sample_disabled")
     return {"samples": sorted(p.name for p in SAMPLES.iterdir() if p.is_dir() and not p.is_symlink())}
 
 
 @app.post("/copy-sample")
 def copy_sample(req: CopyRequest) -> dict[str, str]:
+    if os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging"):
+        raise HTTPException(403, "sample_disabled")
     source = SAMPLES / req.sample
     if not source.is_dir() or source.is_symlink():
         raise HTTPException(404, "sample_not_found")
