@@ -75,6 +75,7 @@ from mcp_api.research import (
     build_lookup_event,
     build_scan_example_payload,
     canonical_payload_hash,
+    classify_scan_kind,
     derive_resource_origin,
     enqueue_outbox_event,
     flush_outbox_batch,
@@ -548,6 +549,14 @@ def execute(tool: str, operation, params: dict | None = None):
     return answer
 
 
+def _is_device_github_scan(row) -> bool:
+    return bool(row is not None and row.get("kind") == "desktop" and row.get("github_repo"))
+
+
+def _is_folder_desktop_scan(row) -> bool:
+    return bool(row is not None and row.get("kind") == "desktop" and not row.get("github_repo"))
+
+
 def owned_scan(conn, who: str, scan_id: str):
     try:
         parsed = UUID(scan_id)
@@ -557,7 +566,7 @@ def owned_scan(conn, who: str, scan_id: str):
         "SELECT * FROM mcp.scans WHERE id=%s AND account_id=%s AND status<>'deleted'",
         (parsed, UUID(who)),
     ).fetchone()
-    if row is not None and row["kind"] == "desktop" and not _desktop_client_allowed():
+    if _is_folder_desktop_scan(row) and not _desktop_client_allowed():
         return None
     return row
 
@@ -583,7 +592,7 @@ def _public_repository_access(owner: str, repo: str) -> bool | None:
 
 
 def _check_github_read_access(who: str, row, *, online_verified: bool = False) -> dict[str, Any] | None:
-    if row["kind"] != "github":
+    if row["kind"] != "github" and not _is_device_github_scan(row):
         return None
     installation_id = row.get("installation_id")
     repo_slug = row.get("github_repo") or ""
@@ -765,6 +774,7 @@ def data_status() -> dict:
         capabilities = [] if _state.auth_mode == "supabase" else ["sample"]
         if _state.github_fetch_enabled:
             capabilities.append("github")
+        capabilities.append("device_github")
         if _desktop_client_allowed():
             capabilities.append("desktop_bridge")
         if _state.gap_finder_enabled:
@@ -777,6 +787,8 @@ def data_status() -> dict:
             "capabilities": capabilities,
             "auth_mode": _state.auth_mode,
             "github_fetch_enabled": _state.github_fetch_enabled,
+            "device_github_enabled": True,
+            "local_folder_bridge_enabled": _desktop_client_allowed(),
             "gap_finder_enabled": _state.gap_finder_enabled,
             "research_enabled": _state.research_enabled,
         })
@@ -785,27 +797,106 @@ def data_status() -> dict:
 
 
 def _desktop_client_allowed() -> bool:
-    """Local scan tools require a registered desktop OAuth client ID."""
+    """Local folder scan tools require a registered desktop OAuth client ID."""
     principal = principal_context.get()
     allowed = {item.strip() for item in os.environ.get("MCP_DESKTOP_CLIENT_IDS", "").split(",") if item.strip()}
     return bool(principal and principal.auth_method == "supabase" and principal.client_id in allowed)
 
 
+def _create_scanner_pair_code(who: str) -> dict[str, Any]:
+    if _state.auth_mode == "supabase" and principal_context.get() is None:
+        return {"error": {"code": "not_authorized", "message": "Authentication is required."}}
+    code = secrets.token_urlsafe(24)
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO mcp.desktop_devices (account_id,pair_code_hash,pair_expires_at)
+               VALUES (%s,%s,now()+interval '10 minutes')""",
+            (UUID(who), sha256(code.encode()).hexdigest()),
+        )
+    return {"pair_code": code, "expires_in_seconds": 600}
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def pair_scanner() -> dict:
+    """Create a short-lived one-use code to pair an installed Encrypp scanner."""
+    return execute("pair_scanner", _create_scanner_pair_code)
+
+
 @server.tool(annotations=WRITE, structured_output=True)
 def pair_desktop() -> dict:
-    """Create a short-lived one-use code to pair an installed Encrypp scanner."""
+    """Create a short-lived one-use code to pair an installed Encrypp scanner (alias for pair_scanner)."""
+    return execute("pair_desktop", _create_scanner_pair_code)
+
+
+@server.tool(annotations=READ, structured_output=True)
+def list_devices() -> dict:
+    """List paired scanners for this account without exposing device tokens or browser folder IDs."""
     def run(who):
-        if not _desktop_client_allowed():
-            return {"error": {"code": "desktop_client_required", "message": "This tool requires a registered desktop AI client."}}
-        code = secrets.token_urlsafe(24)
         with db() as conn:
+            rows = conn.execute(
+                """SELECT d.id, d.label, d.accept_github, d.last_seen_at,
+                          d.token_expires_at, d.revoked_at, d.created_at,
+                          (d.token_hash IS NOT NULL
+                           AND d.revoked_at IS NULL
+                           AND d.token_expires_at > now()
+                           AND d.last_seen_at > now() - interval '2 minutes') AS online,
+                          (SELECT count(*) FROM mcp.desktop_folders f WHERE f.device_id = d.id) AS folder_count
+                     FROM mcp.desktop_devices d
+                    WHERE d.account_id = %s
+                      AND (d.token_hash IS NOT NULL OR d.revoked_at IS NOT NULL)
+                    ORDER BY d.created_at DESC, d.id ASC
+                    LIMIT 50""",
+                (UUID(who),),
+            ).fetchall()
+        devices = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "device_id": str(row["id"]),
+                "accept_github": bool(row.get("accept_github")),
+                "online": bool(row.get("online")),
+                "folder_count": int(row.get("folder_count") or 0),
+                "revoked": row.get("revoked_at") is not None,
+            }
+            if row.get("label"):
+                item["label"] = clean(str(row["label"]), 64)
+            if row.get("last_seen_at"):
+                item["last_seen_at"] = row["last_seen_at"].isoformat()
+            if row.get("token_expires_at"):
+                item["expires_at"] = row["token_expires_at"].isoformat()
+            devices.append(item)
+        return {"devices": devices}
+    return execute("list_devices", run)
+
+
+@server.tool(annotations=DELETE, structured_output=True)
+def revoke_device(device_id: str) -> dict:
+    """Revoke a paired scanner belonging to this account and cancel its unstarted queued jobs."""
+    def run(who):
+        try:
+            parsed_dev = UUID(device_id)
+        except ValueError:
+            return {"error": {"code": "invalid_input", "message": "Invalid device_id."}}
+        with db() as conn:
+            row = conn.execute(
+                """UPDATE mcp.desktop_devices
+                      SET revoked_at=coalesce(revoked_at, now()),
+                          token_hash=NULL,
+                          pair_code_hash=NULL
+                    WHERE id=%s AND account_id=%s
+                    RETURNING id""",
+                (parsed_dev, UUID(who)),
+            ).fetchone()
+            if row is None:
+                return {"error": {"code": "not_found", "message": "Device not found."}}
             conn.execute(
-                """INSERT INTO mcp.desktop_devices (account_id,pair_code_hash,pair_expires_at)
-                   VALUES (%s,%s,now()+interval '10 minutes')""",
-                (UUID(who), sha256(code.encode()).hexdigest()),
+                """UPDATE mcp.scans s
+                      SET status='canceled', error_code='device_revoked', finished_at=coalesce(finished_at, now())
+                     FROM mcp.desktop_jobs j
+                    WHERE j.scan_id=s.id AND j.device_id=%s AND s.account_id=%s AND s.status='queued'""",
+                (parsed_dev, UUID(who)),
             )
-        return {"pair_code": code, "expires_in_seconds": 600}
-    return execute("pair_desktop", run)
+        return {"device_id": str(parsed_dev), "revoked": True}
+    return execute("revoke_device", run, {"device_id": device_id})
 
 
 @server.tool(annotations=WRITE, structured_output=True)
@@ -901,6 +992,136 @@ def _admit_hosted_or_error(
     return {"scan_id": str(scan_id), "status": "queued", "position": position}, None
 
 
+def _validate_and_authorize_github_target(
+    who: str,
+    target: str,
+    installation_id: int | None,
+    ref: str,
+) -> tuple[tuple[Any, str], None] | tuple[None, dict[str, Any]]:
+    try:
+        parsed = parse_github_target(target)
+        validated_ref = parse_github_ref(ref) if ref else ""
+    except ValueError as exc:
+        return None, {"error": {"code": "invalid_input", "message": str(exc)}}
+    if installation_id is None:
+        public = _public_repository_access(parsed.owner, parsed.repo)
+        if public is False:
+            return None, {"error": {"code": "repository_not_authorized", "message": "A GitHub App installation is required for non-public repositories."}}
+        if public is None:
+            return None, {"error": {"code": "revalidation_required", "message": "Public GitHub access could not be verified."}}
+    else:
+        if isinstance(installation_id, bool) or installation_id <= 0:
+            return None, {"error": {"code": "repository_not_authorized", "message": "A valid GitHub App installation_id is required."}}
+        try:
+            current_access = _state.ensure_github_service().revalidate_repository_access(
+                account_id=who,
+                installation_id=installation_id,
+                owner=parsed.owner,
+                repo=parsed.repo,
+            )
+        except GitHubServiceError:
+            return None, {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
+        if not current_access:
+            return None, {"error": {"code": "github_access_revoked", "message": "GitHub repository access has been revoked."}}
+        try:
+            _state.ensure_grant_checker().check_at_submit(
+                account_id=who,
+                installation_id=installation_id,
+                target=parsed,
+            )
+        except GitHubAuthorizationError as exc:
+            return None, {"error": {"code": exc.code, "message": exc.message}}
+    return (parsed, validated_ref), None
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def start_device_repo_scan(
+    target: str,
+    installation_id: int | None = None,
+    ref: str = "",
+    device_id: str | None = None,
+) -> dict:
+    """Queue a GitHub repository scan on this account's paired online local scanner.
+
+    Available to authenticated browser and desktop AI clients; never falls back
+    to Oracle-hosted workers when no online GitHub-enabled device is paired.
+    """
+    def run(who):
+        acct_uuid = UUID(who)
+        if not isinstance(target, str) or not target.startswith("https://") or len(target) > 256:
+            return {"error": {"code": "invalid_input", "message": "Target must be a validated https://github.com/ URL."}}
+        parsed_dev_id: UUID | None = None
+        if device_id is not None:
+            if not isinstance(device_id, str) or not device_id.strip():
+                return {"error": {"code": "invalid_input", "message": "Invalid device_id."}}
+            try:
+                parsed_dev_id = UUID(device_id.strip())
+            except ValueError:
+                return {"error": {"code": "invalid_input", "message": "Invalid device_id."}}
+
+        auth_ok, auth_err = _validate_and_authorize_github_target(who, target, installation_id, ref)
+        if auth_err is not None:
+            return auth_err
+        parsed, validated_ref = auth_ok
+        repo_slug = f"{parsed.owner}/{parsed.repo}"
+
+        with db() as conn:
+            if parsed_dev_id is not None:
+                dev = conn.execute(
+                    """SELECT id FROM mcp.desktop_devices
+                        WHERE id=%s AND account_id=%s AND accept_github=true
+                          AND revoked_at IS NULL AND token_expires_at>now()
+                          AND last_seen_at>now()-interval '2 minutes'""",
+                    (parsed_dev_id, acct_uuid),
+                ).fetchone()
+                if dev is None:
+                    return {"error": {"code": "desktop_offline", "message": "The requested paired GitHub-enabled scanner is offline or unavailable."}}
+                selected_device_id = dev["id"]
+            else:
+                online_devs = conn.execute(
+                    """SELECT id FROM mcp.desktop_devices
+                        WHERE account_id=%s AND accept_github=true
+                          AND revoked_at IS NULL AND token_expires_at>now()
+                          AND last_seen_at>now()-interval '2 minutes'
+                        ORDER BY last_seen_at DESC, id ASC""",
+                    (acct_uuid,),
+                ).fetchall()
+                if not online_devs:
+                    return {"error": {"code": "desktop_offline", "message": "No paired online scanner with GitHub support is connected."}}
+                if len(online_devs) > 1:
+                    return {
+                        "error": {
+                            "code": "ambiguous_device",
+                            "message": "Multiple paired scanners are online; pass device_id from list_devices.",
+                            "device_ids": [str(d["id"]) for d in online_devs[:10]],
+                        }
+                    }
+                selected_device_id = online_devs[0]["id"]
+
+            scan_id, reject_reason = PostgresFairQueue.admit_desktop_scan(
+                conn,
+                account_id=acct_uuid,
+                device_id=selected_device_id,
+                job_type="github",
+                folder_id=None,
+                target=parsed.canonical_url,
+                commit_or_ref=validated_ref or None,
+                installation_id=installation_id,
+                github_repo=repo_slug,
+                max_per_account_pending=MAX_PER_ACCOUNT_PENDING,
+            )
+            if reject_reason is not None:
+                _state.scan_metrics["saturation_rejections_total"] += 1
+                return {"error": {"code": "queue_full", "message": "Account device scan queue is full."}}
+        return {"scan_id": str(scan_id), "device_id": str(selected_device_id), "status": "queued"}
+
+    return execute(
+        "start_device_repo_scan",
+        run,
+        {"target": target, "installation_id": installation_id, "ref": ref, "device_id": device_id},
+    )
+
+
 @server.tool(annotations=WRITE, structured_output=True)
 def start_scan(target: str, installation_id: int | None = None, ref: str = "") -> dict:
     """Queue a sample or GitHub scan; private repos require an App installation."""
@@ -938,37 +1159,10 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
                         "message": "Hosted GitHub scanning is disabled until isolation and egress controls are verified.",
                     }
                 }
-            try:
-                parsed = parse_github_target(target)
-                validated_ref = parse_github_ref(ref) if ref else ""
-            except ValueError as exc:
-                return {"error": {"code": "invalid_input", "message": str(exc)}}
-            if installation_id is None:
-                public = _public_repository_access(parsed.owner, parsed.repo)
-                if public is False:
-                    return {"error": {"code": "repository_not_authorized", "message": "A GitHub App installation is required for non-public repositories."}}
-                if public is None:
-                    return {"error": {"code": "revalidation_required", "message": "Public GitHub access could not be verified."}}
-            else:
-                if isinstance(installation_id, bool) or installation_id <= 0:
-                    return {"error": {"code": "repository_not_authorized", "message": "A valid GitHub App installation_id is required."}}
-                try:
-                    current_access = _state.ensure_github_service().revalidate_repository_access(
-                        account_id=who, installation_id=installation_id,
-                        owner=parsed.owner, repo=parsed.repo,
-                    )
-                except GitHubServiceError:
-                    return {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
-                if not current_access:
-                    return {"error": {"code": "github_access_revoked", "message": "GitHub repository access has been revoked."}}
-                try:
-                    _state.ensure_grant_checker().check_at_submit(
-                        account_id=who,
-                        installation_id=installation_id,
-                        target=parsed,
-                    )
-                except GitHubAuthorizationError as exc:
-                    return {"error": {"code": exc.code, "message": exc.message}}
+            auth_ok, auth_err = _validate_and_authorize_github_target(who, target, installation_id, ref)
+            if auth_err is not None:
+                return auth_err
+            parsed, validated_ref = auth_ok
 
             repo_slug = f"{parsed.owner}/{parsed.repo}"
             with db() as conn:
@@ -1057,7 +1251,7 @@ def list_findings(scan_id: str, triage: str = "review", min_severity: str = "inf
             answer = {"source": "scanner", "findings": page, "total": len(matches)}
             if next_offset < len(matches):
                 answer["next_cursor"] = str(next_offset)
-            scan_kind_val = row["kind"]
+            scan_kind_val = classify_scan_kind(row)
         if _state.research_enabled:
             agg_event = build_finding_filter_event(
                 research_actor_id=_research_actor(who),
@@ -1121,10 +1315,10 @@ def list_scans(limit: int = 25) -> dict:
             return {"error": {"code": "invalid_input", "message": "The limit is invalid."}}
         with db() as conn:
             rows = conn.execute(
-                "SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR %s) ORDER BY created_at DESC LIMIT %s",
+                "SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR github_repo IS NOT NULL OR %s) ORDER BY created_at DESC LIMIT %s",
                 (UUID(who), _desktop_client_allowed(), limit),
             ).fetchall()
-            github_rows = any(row["kind"] == "github" for row in rows)
+            github_rows = any(row["kind"] == "github" or _is_device_github_scan(row) for row in rows)
             if github_rows:
                 try:
                     _state.ensure_github_service().sync_user_installations(account_id=who)
@@ -1434,7 +1628,7 @@ def submit_conversation_example(
                     tool_trace=tool_trace,
                     scan_id=str(parsed_scan_id) if parsed_scan_id else "",
                     note=note,
-                    scan_kind=str(row["kind"]) if row is not None else "",
+                    scan_kind=classify_scan_kind(row) if row is not None else "",
                 )
             except ValueError as exc:
                 return {"error": {"code": "invalid_input", "message": str(exc)}}
@@ -1955,6 +2149,8 @@ def healthz():
 
 class DesktopPairClaim(BaseModel):
     pair_code: str = Field(min_length=16, max_length=128)
+    accept_github: bool = False
+    label: str = Field(default="", max_length=64)
 
 
 class DesktopFolder(BaseModel):
@@ -1963,7 +2159,9 @@ class DesktopFolder(BaseModel):
 
 
 class DesktopJobFailure(BaseModel):
-    reason: str = Field(pattern=r"^(scanner_failed|sharing_declined|folder_unavailable|scan_timed_out)$")
+    reason: str = Field(
+        pattern=r"^(scanner_failed|sharing_declined|folder_unavailable|scan_timed_out|github_clone_failed|github_auth_required|github_repo_unavailable|job_canceled|unsupported_job_type)$"
+    )
 
 
 def _desktop_device(request: Request) -> dict | None:
@@ -1975,7 +2173,7 @@ def _desktop_device(request: Request) -> dict | None:
         return conn.execute(
             """UPDATE mcp.desktop_devices SET last_seen_at=now()
                WHERE token_hash=%s AND revoked_at IS NULL AND token_expires_at>now()
-               RETURNING id,account_id""",
+               RETURNING id,account_id,accept_github""",
             (token_hash,),
         ).fetchone()
 
@@ -1983,19 +2181,29 @@ def _desktop_device(request: Request) -> dict | None:
 @app.post("/desktop/pair/claim")
 def desktop_pair_claim(req: DesktopPairClaim):
     token = secrets.token_urlsafe(48)
+    clean_label = clean(req.label, 64)
     with db() as conn:
         row = conn.execute(
             """UPDATE mcp.desktop_devices
                SET pair_code_hash=NULL,pair_expires_at=NULL,token_hash=%s,
-                   token_expires_at=now()+interval '24 hours',last_seen_at=now()
+                   token_expires_at=now()+interval '24 hours',
+                   accept_github=%s,label=%s,last_seen_at=now()
                WHERE pair_code_hash=%s AND pair_expires_at>now()
                  AND token_hash IS NULL AND revoked_at IS NULL
                RETURNING id""",
-            (sha256(token.encode()).hexdigest(), sha256(req.pair_code.encode()).hexdigest()),
+            (sha256(token.encode()).hexdigest(), bool(req.accept_github), clean_label, sha256(req.pair_code.encode()).hexdigest()),
         ).fetchone()
     if row is None:
         return JSONResponse({"error": "invalid_or_expired_pair_code"}, status_code=403)
-    return JSONResponse({"device_id": str(row["id"]), "device_token": token, "expires_in_seconds": 86400}, headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        {
+            "device_id": str(row["id"]),
+            "device_token": token,
+            "expires_in_seconds": 86400,
+            "accept_github": bool(req.accept_github),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/desktop/folders")
@@ -2020,23 +2228,73 @@ def desktop_jobs(request: Request):
     device = _desktop_device(request)
     if device is None:
         return JSONResponse({"error": "not_authorized"}, status_code=401)
+    accept_github = bool(device.get("accept_github"))
     with db() as conn:
         rows = conn.execute(
-            """SELECT j.scan_id,j.folder_id FROM mcp.desktop_jobs j
-               JOIN mcp.scans s ON s.id=j.scan_id
-               WHERE j.device_id=%s AND s.account_id=%s
-                 AND s.status IN ('queued','analyzing')
-               ORDER BY j.created_at LIMIT 5""",
-            (device["id"], device["account_id"]),
+            """SELECT j.scan_id, j.job_type, j.folder_id,
+                      s.account_id, s.target, s.commit, s.installation_id, s.github_repo
+                 FROM mcp.desktop_jobs j
+                 JOIN mcp.scans s ON s.id=j.scan_id
+                WHERE j.device_id=%s AND s.account_id=%s
+                  AND s.status IN ('queued','analyzing')
+                  AND s.cancel_requested_at IS NULL
+                  AND (j.job_type='folder' OR %s)
+                ORDER BY j.created_at LIMIT 5""",
+            (device["id"], device["account_id"], accept_github),
         ).fetchall()
-        for row in rows:
+    delivered: list[dict[str, Any]] = []
+    for row in rows:
+        job_type = row.get("job_type") or "folder"
+        if job_type == "github":
+            denied = _check_github_read_access(
+                str(row["account_id"]),
+                {
+                    "kind": "desktop",
+                    "installation_id": row.get("installation_id"),
+                    "github_repo": row.get("github_repo"),
+                },
+            )
+            if denied is not None:
+                err_code = denied["error"]["code"]
+                if err_code in ("repository_not_authorized", "github_access_revoked"):
+                    with db() as conn:
+                        conn.execute(
+                            """UPDATE mcp.scans
+                                  SET status='failed', error_code=%s, finished_at=now()
+                                WHERE id=%s AND status IN ('queued','analyzing')""",
+                            (err_code, row["scan_id"]),
+                        )
+                continue
+        with db() as conn:
             conn.execute(
                 """UPDATE mcp.scans SET status='analyzing',started_at=coalesce(started_at,now())
-                   WHERE id=%s AND status='queued'""",
+                   WHERE id=%s AND status='queued' AND cancel_requested_at IS NULL""",
                 (row["scan_id"],),
             )
             conn.execute("UPDATE mcp.desktop_jobs SET claimed_at=coalesce(claimed_at,now()) WHERE scan_id=%s", (row["scan_id"],))
-    return JSONResponse({"jobs": [{"scan_id": str(row["scan_id"]), "folder_id": row["folder_id"]} for row in rows]}, headers={"Cache-Control": "no-store"})
+        if job_type == "github":
+            delivered.append({
+                "scan_id": str(row["scan_id"]),
+                "job_type": "github",
+                "target": row["target"],
+                "ref": row.get("commit") or "",
+            })
+        else:
+            delivered.append({
+                "scan_id": str(row["scan_id"]),
+                "job_type": "folder",
+                "folder_id": row["folder_id"],
+            })
+    return JSONResponse({"jobs": delivered}, headers={"Cache-Control": "no-store"})
+
+
+def _validated_desktop_commit(raw_commit: Any) -> str | None:
+    if not isinstance(raw_commit, str):
+        return None
+    s = raw_commit.strip().lower()
+    if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
+        return s
+    return None
 
 
 @app.post("/desktop/jobs/{scan_id}/complete")
@@ -2059,12 +2317,20 @@ async def desktop_complete(scan_id: str, request: Request):
             raise ValueError("invalid report")
     except (ValueError, UnicodeDecodeError):
         return JSONResponse({"error": "invalid_report"}, status_code=422)
-    summary = {key: clean(value, 100) if isinstance(value, str) else value for key, value in payload["summary"].items() if key in {"files_analyzed", "total_findings", "weak_count", "quantum_vulnerable_count", "coverage_gaps", "scanner_version", "data_version"} and isinstance(value, (int, str)) and not isinstance(value, bool)}
+    summary: dict[str, Any] = {}
+    for key, value in payload["summary"].items():
+        if key in {"files_analyzed", "total_findings", "weak_count", "quantum_vulnerable_count", "coverage_gaps", "scanner_version", "data_version"} and isinstance(value, (int, str)) and not isinstance(value, bool):
+            summary[key] = clean(value, 100) if isinstance(value, str) else value
+        elif key in {"findings_truncated", "coverage_truncated"} and isinstance(value, bool):
+            summary[key] = value
+    commit_sha = _validated_desktop_commit(payload.get("commit")) or _validated_desktop_commit(payload["summary"].get("commit"))
     findings = []
     for finding in payload["findings"][:500]:
         if not isinstance(finding, dict):
             continue
         item = {key: clean(value, 200) if isinstance(value, str) else value for key, value in finding.items() if key in {"id", "rule", "confidence", "status", "algorithm", "mode", "line", "replacement"} and isinstance(value, (str, int, float)) and not isinstance(value, bool)}
+        if isinstance(finding.get("flags"), list):
+            item["flags"] = [clean(str(fl), 48) for fl in finding["flags"][:8] if isinstance(fl, str) and clean(fl, 48)]
         item["triage"] = finding.get("triage") if finding.get("triage") in {"review", "background"} else "review"
         item["severity"] = finding.get("severity") if finding.get("severity") in {"info", "low", "medium", "high", "critical"} else "info"
         item["evidence"] = finding.get("evidence") if finding.get("evidence") in {"mentioned", "called", "implemented"} else "mentioned"
@@ -2091,7 +2357,10 @@ async def desktop_complete(scan_id: str, request: Request):
                ON CONFLICT (scan_id) DO NOTHING""",
             (parsed_id, json.dumps(summary), json.dumps(findings), json.dumps(coverage)),
         )
-        conn.execute("UPDATE mcp.scans SET status='done',finished_at=now() WHERE id=%s", (parsed_id,))
+        if commit_sha is not None:
+            conn.execute("UPDATE mcp.scans SET status='done',commit=%s,finished_at=now() WHERE id=%s", (commit_sha, parsed_id))
+        else:
+            conn.execute("UPDATE mcp.scans SET status='done',finished_at=now() WHERE id=%s", (parsed_id,))
     return {"scan_id": scan_id, "status": "done"}
 
 

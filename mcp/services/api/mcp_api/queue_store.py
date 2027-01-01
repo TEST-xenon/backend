@@ -349,10 +349,26 @@ class PostgresFairQueue:
         *,
         account_id: UUID,
         device_id: UUID,
-        folder_id: str,
+        folder_id: str | None = None,
+        job_type: str = "folder",
+        target: str = "",
+        commit_or_ref: str | None = None,
+        installation_id: int | None = None,
+        github_repo: str | None = None,
         max_per_account_pending: int = 2,
     ) -> tuple[UUID | None, str | None]:
-        """Atomically enqueue a desktop local scan without consuming cloud daily quota."""
+        """Atomically enqueue a folder or GitHub device job without using cloud daily quota."""
+        if job_type not in ("folder", "github"):
+            raise ValueError("Invalid desktop job_type")
+        if job_type == "folder" and not folder_id:
+            raise ValueError("folder_id is required for folder jobs")
+        if job_type == "github":
+            folder_id = None
+            if not target or not github_repo:
+                raise ValueError("target and github_repo are required for github jobs")
+        else:
+            target = target or (folder_id or "")
+
         conn.execute(
             "SELECT pg_advisory_xact_lock(%s, %s)",
             (ACCOUNT_DESKTOP_ADMISSION_LOCK_NS, _account_lock_id(account_id)),
@@ -364,14 +380,22 @@ class PostgresFairQueue:
         ).fetchone()["n"]
         if pending >= max_per_account_pending:
             return None, "account_queue_full"
-        scan = conn.execute(
-            """INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)
-               VALUES (%s,'desktop',%s,'queued',1) RETURNING id""",
-            (account_id, folder_id),
-        ).fetchone()
+        if job_type == "github":
+            scan = conn.execute(
+                """INSERT INTO mcp.scans
+                   (account_id,kind,target,commit,installation_id,github_repo,status,max_attempts)
+                   VALUES (%s,'desktop',%s,%s,%s,%s,'queued',1) RETURNING id""",
+                (account_id, target, commit_or_ref, installation_id, github_repo),
+            ).fetchone()
+        else:
+            scan = conn.execute(
+                """INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)
+                   VALUES (%s,'desktop',%s,'queued',1) RETURNING id""",
+                (account_id, target),
+            ).fetchone()
         conn.execute(
-            "INSERT INTO mcp.desktop_jobs (scan_id,device_id,folder_id) VALUES (%s,%s,%s)",
-            (scan["id"], device_id, folder_id),
+            "INSERT INTO mcp.desktop_jobs (scan_id,device_id,job_type,folder_id) VALUES (%s,%s,%s,%s)",
+            (scan["id"], device_id, job_type, folder_id),
         )
         return scan["id"], None
 

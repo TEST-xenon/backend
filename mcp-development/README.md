@@ -144,8 +144,9 @@ disposable RS256 JWKS server (zero real Supabase or GitHub credentials,
 
 ```powershell
 ..\.venv\Scripts\python.exe scripts\load-test-1000.py --prepare-jwks
-docker compose -p mcp-load-test -f compose.yml -f compose.load-test.yml up -d --build
+docker compose -p mcp-load-test -f compose.yml -f compose.load-test.yml up -d --build --wait
 ..\.venv\Scripts\python.exe scripts\load-test-1000.py --project mcp-load-test
+..\.venv\Scripts\python.exe scripts\load-test-idle-devices.py --project mcp-load-test
 docker compose -p mcp-load-test -f compose.yml -f compose.load-test.yml down -v
 ```
 

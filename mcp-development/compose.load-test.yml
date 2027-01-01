@@ -91,6 +91,10 @@ services:
     cpus: 1.0
     mem_limit: 512m
 
+  fetcher:
+    build: {context: ../mcp, dockerfile: services/fetcher/Dockerfile.hosted}
+    networks: [fetchnet, github_egress]
+
   analyzer:
     cpus: 2.0
     mem_limit: 3g
@@ -101,3 +105,6 @@ services:
     pids_limit: 256
     cpus: 0.5
     mem_limit: 256m
+
+networks:
+  github_egress: {}

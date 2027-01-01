@@ -166,11 +166,11 @@ def copy_sample(req: CopyRequest) -> dict[str, str]:
 def check_public(req: PublicRepoRequest) -> dict[str, bool]:
     """Confirm a canonical GitHub repository is anonymously readable.
 
-    Git runs without ambient credentials or a token. This endpoint is internal
-    to the hosted stack and is checked again at job start and result reads.
+    Git runs without ambient credentials or a token (ls-remote only; no clone
+    or /work checkout). Intentionally stays available even when Oracle-hosted
+    cloning (GITHUB_FETCH_ENABLED=false) is off so paired-device GitHub jobs
+    can still validate public visibility.
     """
-    if not is_github_fetch_enabled():
-        raise HTTPException(403, "github_fetch_disabled")
     try:
         _verify_github_dns_public()
         argv = build_ls_remote_argv(owner=req.owner, repo=req.repo)

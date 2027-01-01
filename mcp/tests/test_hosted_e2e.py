@@ -241,6 +241,201 @@ class FakeConn:
             )
             return FakeCursorResult([{"n": n}])
 
+        if q.startswith("INSERT INTO mcp.desktop_devices (account_id,pair_code_hash,pair_expires_at)"):
+            did = uuid4()
+            self._db.desktop_devices[str(did)] = {
+                "id": did,
+                "account_id": params[0],
+                "pair_code_hash": params[1],
+                "pair_expires_at": datetime.now(timezone.utc) + timedelta(minutes=10),
+                "token_hash": None,
+                "token_expires_at": None,
+                "accept_github": False,
+                "label": "",
+                "last_seen_at": None,
+                "revoked_at": None,
+                "created_at": datetime.now(timezone.utc),
+            }
+            return FakeCursorResult()
+
+        if q.startswith("UPDATE mcp.desktop_devices SET pair_code_hash=NULL"):
+            token_hash, accept_gh, label, pair_hash = params
+            now = datetime.now(timezone.utc)
+            for dev in self._db.desktop_devices.values():
+                if (
+                    dev.get("pair_code_hash") == pair_hash
+                    and dev.get("pair_expires_at") is not None
+                    and dev["pair_expires_at"] > now
+                    and dev.get("token_hash") is None
+                    and dev.get("revoked_at") is None
+                ):
+                    dev["pair_code_hash"] = None
+                    dev["pair_expires_at"] = None
+                    dev["token_hash"] = token_hash
+                    dev["token_expires_at"] = now + timedelta(hours=24)
+                    dev["accept_github"] = bool(accept_gh)
+                    dev["label"] = label
+                    dev["last_seen_at"] = now
+                    return FakeCursorResult([{"id": dev["id"]}])
+            return FakeCursorResult([])
+
+        if q.startswith("INSERT INTO mcp.desktop_folders"):
+            did, fid, label = params
+            for existing in self._db.desktop_folders:
+                if existing["device_id"] == did and existing["folder_id"] == fid:
+                    existing["label"] = label
+                    return FakeCursorResult()
+            self._db.desktop_folders.append({"device_id": did, "folder_id": fid, "label": label})
+            return FakeCursorResult()
+
+        if q.startswith("SELECT d.id, d.label, d.accept_github"):
+            aid = str(params[0])
+            now = datetime.now(timezone.utc)
+            rows = []
+            for dev in self._db.desktop_devices.values():
+                if str(dev["account_id"]) == aid and (dev.get("token_hash") is not None or dev.get("revoked_at") is not None):
+                    online = bool(
+                        dev.get("token_hash") is not None
+                        and dev.get("revoked_at") is None
+                        and dev.get("token_expires_at") is not None
+                        and dev["token_expires_at"] > now
+                        and dev.get("last_seen_at") is not None
+                        and dev["last_seen_at"] > now - timedelta(minutes=2)
+                    )
+                    fcount = sum(1 for f in self._db.desktop_folders if f["device_id"] == dev["id"])
+                    rows.append({
+                        "id": dev["id"],
+                        "label": dev.get("label", ""),
+                        "accept_github": dev.get("accept_github", False),
+                        "last_seen_at": dev.get("last_seen_at"),
+                        "token_expires_at": dev.get("token_expires_at"),
+                        "revoked_at": dev.get("revoked_at"),
+                        "created_at": dev.get("created_at"),
+                        "online": online,
+                        "folder_count": fcount,
+                    })
+            rows.sort(key=lambda r: (r["created_at"], str(r["id"])), reverse=True)
+            return FakeCursorResult(rows[:50])
+
+        if q.startswith("UPDATE mcp.desktop_devices SET revoked_at=coalesce(revoked_at, now())"):
+            did, aid = str(params[0]), str(params[1])
+            dev = self._db.desktop_devices.get(did)
+            if dev and str(dev["account_id"]) == aid:
+                dev["revoked_at"] = dev.get("revoked_at") or datetime.now(timezone.utc)
+                dev["token_hash"] = None
+                dev["pair_code_hash"] = None
+                return FakeCursorResult([{"id": dev["id"]}])
+            return FakeCursorResult([])
+
+        if q.startswith("UPDATE mcp.scans s SET status='canceled', error_code='device_revoked'"):
+            did, aid = str(params[0]), str(params[1])
+            for j in self._db.desktop_jobs.values():
+                if str(j["device_id"]) == did:
+                    rec = self._db.scans.get(str(j["scan_id"]))
+                    if rec and str(rec["account_id"]) == aid and rec["status"] == "queued":
+                        rec["status"] = "canceled"
+                        rec["error_code"] = "device_revoked"
+            return FakeCursorResult()
+
+        if q.startswith("SELECT id FROM mcp.desktop_devices WHERE id=%s AND account_id=%s AND accept_github=true"):
+            did, aid = str(params[0]), str(params[1])
+            now = datetime.now(timezone.utc)
+            dev = self._db.desktop_devices.get(did)
+            if (
+                dev
+                and str(dev["account_id"]) == aid
+                and dev.get("accept_github") is True
+                and dev.get("revoked_at") is None
+                and dev.get("token_expires_at") is not None
+                and dev["token_expires_at"] > now
+                and dev.get("last_seen_at") is not None
+                and dev["last_seen_at"] > now - timedelta(minutes=2)
+            ):
+                return FakeCursorResult([{"id": dev["id"]}])
+            return FakeCursorResult([])
+
+        if q.startswith("SELECT id FROM mcp.desktop_devices WHERE account_id=%s AND accept_github=true"):
+            aid = str(params[0])
+            now = datetime.now(timezone.utc)
+            matching = [
+                dev
+                for dev in self._db.desktop_devices.values()
+                if str(dev["account_id"]) == aid
+                and dev.get("accept_github") is True
+                and dev.get("revoked_at") is None
+                and dev.get("token_expires_at") is not None
+                and dev["token_expires_at"] > now
+                and dev.get("last_seen_at") is not None
+                and dev["last_seen_at"] > now - timedelta(minutes=2)
+            ]
+            matching.sort(key=lambda d: (d["last_seen_at"], str(d["id"])), reverse=True)
+            return FakeCursorResult([{"id": d["id"]} for d in matching])
+
+        if q.startswith("UPDATE mcp.desktop_devices SET last_seen_at=now() WHERE token_hash=%s"):
+            tok_hash = params[0]
+            now = datetime.now(timezone.utc)
+            for dev in self._db.desktop_devices.values():
+                if (
+                    dev.get("token_hash") == tok_hash
+                    and dev.get("revoked_at") is None
+                    and dev.get("token_expires_at") is not None
+                    and dev["token_expires_at"] > now
+                ):
+                    dev["last_seen_at"] = now
+                    return FakeCursorResult([{"id": dev["id"], "account_id": dev["account_id"], "accept_github": dev.get("accept_github", False)}])
+            return FakeCursorResult([])
+
+        if q.startswith("SELECT j.scan_id, j.job_type, j.folder_id, s.account_id"):
+            did, aid, accept_gh = str(params[0]), str(params[1]), bool(params[2])
+            rows = []
+            for j in self._db.desktop_jobs.values():
+                if str(j["device_id"]) != did:
+                    continue
+                rec = self._db.scans.get(str(j["scan_id"]))
+                if not rec or str(rec["account_id"]) != aid:
+                    continue
+                jtype = j.get("job_type", "folder")
+                if rec["status"] in ("queued", "analyzing") and rec.get("cancel_requested_at") is None and (jtype == "folder" or accept_gh):
+                    rows.append({
+                        "scan_id": rec["id"],
+                        "job_type": jtype,
+                        "folder_id": j.get("folder_id"),
+                        "account_id": rec["account_id"],
+                        "target": rec["target"],
+                        "commit": rec.get("commit"),
+                        "installation_id": rec.get("installation_id"),
+                        "github_repo": rec.get("github_repo"),
+                        "created_at": rec["created_at"],
+                    })
+            rows.sort(key=lambda r: r["created_at"])
+            return FakeCursorResult(rows[:5])
+
+        if q.startswith("INSERT INTO mcp.scans (account_id,kind,target,commit,installation_id,github_repo,status,max_attempts)"):
+            sid = uuid4()
+            rec = {
+                "id": sid,
+                "account_id": params[0],
+                "kind": "desktop",
+                "target": params[1],
+                "commit": params[2],
+                "status": "queued",
+                "error_code": None,
+                "priority": 0,
+                "attempts": 0,
+                "max_attempts": 1,
+                "lease_owner": None,
+                "lease_expires_at": None,
+                "heartbeat_at": None,
+                "cancel_requested_at": None,
+                "installation_id": params[3],
+                "github_repo": params[4],
+                "reservation_id": None,
+                "created_at": datetime.now(timezone.utc),
+                "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            }
+            self._db.scans[str(sid)] = rec
+            return FakeCursorResult([{"id": sid}])
+
         if q.startswith("INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)"):
             sid = uuid4()
             rec = {
@@ -267,9 +462,58 @@ class FakeConn:
             self._db.scans[str(sid)] = rec
             return FakeCursorResult([{"id": sid}])
 
+        if q.startswith("INSERT INTO mcp.desktop_jobs (scan_id,device_id,job_type,folder_id)"):
+            sid, did, jtype, fid = params
+            self._db.desktop_jobs[str(sid)] = {"scan_id": sid, "device_id": did, "job_type": jtype, "folder_id": fid, "claimed_at": None}
+            return FakeCursorResult()
+
         if q.startswith("INSERT INTO mcp.desktop_jobs (scan_id,device_id,folder_id)"):
             sid = params[0]
-            self._db.desktop_jobs[str(sid)] = {"scan_id": sid, "device_id": params[1], "folder_id": params[2]}
+            self._db.desktop_jobs[str(sid)] = {"scan_id": sid, "device_id": params[1], "job_type": "folder", "folder_id": params[2], "claimed_at": None}
+            return FakeCursorResult()
+
+        if q.startswith("UPDATE mcp.scans SET status='analyzing',started_at=coalesce(started_at,now()) WHERE id=%s AND status='queued'"):
+            rec = self._db.scans.get(str(params[0]))
+            if rec and rec["status"] == "queued" and rec.get("cancel_requested_at") is None:
+                rec["status"] = "analyzing"
+            return FakeCursorResult()
+
+        if q.startswith("UPDATE mcp.desktop_jobs SET claimed_at=coalesce(claimed_at,now()) WHERE scan_id=%s"):
+            j = self._db.desktop_jobs.get(str(params[0]))
+            if j and j.get("claimed_at") is None:
+                j["claimed_at"] = datetime.now(timezone.utc)
+            return FakeCursorResult()
+
+        if q.startswith("SELECT s.status,s.cancel_requested_at FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id"):
+            sid, did, aid = str(params[0]), str(params[1]), str(params[2])
+            j = self._db.desktop_jobs.get(sid)
+            rec = self._db.scans.get(sid)
+            if j and rec and str(j["device_id"]) == did and str(rec["account_id"]) == aid:
+                return FakeCursorResult([{"status": rec["status"], "cancel_requested_at": rec.get("cancel_requested_at")}])
+            return FakeCursorResult([])
+
+        if q.startswith("SELECT s.status FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id"):
+            sid, did, aid = str(params[0]), str(params[1]), str(params[2])
+            j = self._db.desktop_jobs.get(sid)
+            rec = self._db.scans.get(sid)
+            if j and rec and str(j["device_id"]) == did and str(rec["account_id"]) == aid:
+                return FakeCursorResult([{"status": rec["status"]}])
+            return FakeCursorResult([])
+
+        if q.startswith("UPDATE mcp.scans SET status='done',commit=%s,finished_at=now() WHERE id=%s"):
+            commit_sha, sid = params
+            rec = self._db.scans.get(str(sid))
+            if rec:
+                rec["status"] = "done"
+                rec["commit"] = commit_sha
+            return FakeCursorResult()
+
+        if q.startswith("UPDATE mcp.scans SET status='failed', error_code=%s, finished_at=now() WHERE id=%s"):
+            code, sid = params
+            rec = self._db.scans.get(str(sid))
+            if rec and rec["status"] in ("queued", "analyzing"):
+                rec["status"] = "failed"
+                rec["error_code"] = code
             return FakeCursorResult()
 
         if q.startswith("INSERT INTO mcp.scans (account_id, kind, target, reservation_id)"):
@@ -335,9 +579,15 @@ class FakeConn:
                 return FakeCursorResult([dict(rec)])
             return FakeCursorResult([])
 
-        if q.startswith("SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR %s) ORDER BY created_at DESC LIMIT %s"):
+        if q.startswith("SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR github_repo IS NOT NULL OR %s) ORDER BY created_at DESC LIMIT %s"):
             aid, allow_desktop, limit = str(params[0]), bool(params[1]), int(params[2])
-            rows = [dict(s) for s in self._db.scans.values() if str(s["account_id"]) == aid and s["status"] != "deleted" and (s["kind"] != "desktop" or allow_desktop)]
+            rows = [
+                dict(s)
+                for s in self._db.scans.values()
+                if str(s["account_id"]) == aid
+                and s["status"] != "deleted"
+                and (s["kind"] != "desktop" or bool(s.get("github_repo")) or allow_desktop)
+            ]
             rows.sort(key=lambda r: r["created_at"], reverse=True)
             return FakeCursorResult(rows[:limit])
 
@@ -444,7 +694,7 @@ class FakeConn:
                 "summary": json.loads(params[1]),
                 "findings": json.loads(params[2]),
                 "coverage": json.loads(params[3]),
-                "leads": json.loads(params[4]),
+                "leads": json.loads(params[4]) if len(params) > 4 else [],
             }
             return FakeCursorResult()
 
@@ -666,6 +916,18 @@ def hosted_env():
 
     class FakeGitHubService:
         def sync_user_installations(self, *, account_id: str) -> dict[str, int]:
+            for key, grant in list(grants.grants.items()):
+                if key[0] == account_id:
+                    allowed = live_access.get(key, True)
+                    grants.grants[key] = InstallationGrant(
+                        account_id=grant.account_id,
+                        installation_id=grant.installation_id,
+                        status=grant.status,
+                        permissions=grant.permissions,
+                        repo_granted=allowed,
+                        last_verified_at=grant.last_verified_at,
+                        revoked_at=None if allowed else datetime.now(timezone.utc),
+                    )
             return {"installations_synced": 1, "repositories_synced": 1}
 
         def revalidate_repository_access(
@@ -1020,7 +1282,10 @@ def test_dual_host_routing_browser_desktop_block_saturation_and_cleanup(hosted_e
     tok = api_app.principal_context.set(AuthenticatedAccount(acct_a, "supabase", ro_rw, "browser-client"))
     acct_tok = api_app.account_context.set(acct_a)
     try:
-        assert api_app.pair_desktop()["error"]["code"] == "desktop_client_required"
+        pair_b = api_app.pair_scanner()
+        assert "pair_code" in pair_b and pair_b["expires_in_seconds"] == 600
+        pair_compat = api_app.pair_desktop()
+        assert "pair_code" in pair_compat
         assert api_app.start_local_scan("proj1")["error"]["code"] == "desktop_client_required"
     finally:
         api_app.account_context.reset(acct_tok)
@@ -1173,5 +1438,190 @@ def test_dev_sample_fixture_and_jwks_override_fail_closed_in_production(hosted_e
     ro_rw = frozenset({"mcp:read", "mcp:scan"})
     denied = _call_as(acct_a, ro_rw, api_app.start_scan, "sample:python")
     assert denied["error"]["code"] == "invalid_input"
+
+
+def test_paired_device_github_scan_browser_and_privacy_isolation(hosted_env, monkeypatch):
+    from mcp_api.oauth_metadata import AuthenticatedAccount
+
+    db = hosted_env["db"]
+    acct_a = hosted_env["acct_a"]
+    acct_b = hosted_env["acct_b"]
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+    monkeypatch.setenv("MCP_DESKTOP_CLIENT_IDS", "desktop-approved")
+
+    # Keep Oracle-hosted GitHub fetching explicitly disabled; device GitHub still works.
+    api_app.configure_runtime(github_fetch_enabled=False, allowed_hosts=("mcp.encrypp.com",))
+    hosted_env["http"].public_repos.add(("acme", "public-repo"))
+    client = TestClient(api_app.app)
+
+    # Rejects before device pairing or on bad target URLs.
+    assert _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://acme.example/repo")["error"]["code"] == "invalid_input"
+    assert _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://u:p@github.com/acme/public-repo")["error"]["code"] == "invalid_input"
+    assert _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "C:\\local\\path")["error"]["code"] == "invalid_input"
+    assert _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/public-repo")["error"]["code"] == "desktop_offline"
+
+    # Browser client creates one-use pairing code and pairs scanner with --accept-github (zero folders).
+    pair = _call_as(acct_a, ro_rw, api_app.pair_scanner)
+    claim = client.post(
+        "/desktop/pair/claim",
+        headers={"host": "mcp.encrypp.com"},
+        json={"pair_code": pair["pair_code"], "accept_github": True, "label": "workstation"},
+    )
+    assert claim.status_code == 200
+    dev_id = claim.json()["device_id"]
+    dev_tok = claim.json()["device_token"]
+
+    # Register a folder too on another desktop-only scan to prove browser never sees folder results or folder IDs.
+    assert client.post(
+        "/desktop/folders",
+        headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {dev_tok}"},
+        json={"folder_id": "secret_folder", "label": "Secret"},
+    ).status_code == 200
+
+    devs = _call_as(acct_a, ro_rw, api_app.list_devices)["devices"]
+    assert len(devs) == 1
+    assert devs[0]["device_id"] == dev_id
+    assert devs[0]["accept_github"] is True
+    assert devs[0]["folder_count"] == 1
+    assert "secret_folder" not in json.dumps(devs)
+    assert dev_tok not in json.dumps(devs)
+
+    # Desktop client starts a local folder scan; browser client cannot see it in list_scans or owned_scan.
+    dtok = api_app.principal_context.set(AuthenticatedAccount(acct_a, "supabase", ro_rw, "desktop-approved"))
+    at_tok = api_app.account_context.set(acct_a)
+    try:
+        folder_scan = api_app.start_local_scan("secret_folder")
+        assert "scan_id" in folder_scan
+    finally:
+        api_app.account_context.reset(at_tok)
+        api_app.principal_context.reset(dtok)
+
+    assert _call_as(acct_a, ro_rw, api_app.get_scan, folder_scan["scan_id"])["error"]["code"] == "not_found"
+    assert _call_as(acct_a, ro_rw, api_app.list_scans)["scans"] == []
+
+    # Cancel local folder scan so account pending quota has headroom, and keep status terminal.
+    db.scans[folder_scan["scan_id"]]["status"] = "canceled"
+
+    # Browser client queues a public GitHub scan on the paired device despite GITHUB_FETCH_ENABLED=False.
+    gh_job = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/public-repo")
+    assert "scan_id" in gh_job and gh_job["device_id"] == dev_id
+
+    # Oracle cloud worker must NEVER claim device-GitHub jobs (kind stays 'desktop').
+    assert api_app.process_one("oracle-worker-1") is False
+    assert db.scans[gh_job["scan_id"]]["kind"] == "desktop"
+
+    # Device polls GET /desktop/jobs and gets typed github job without credentials/tokens.
+    jobs_resp = client.get(
+        "/desktop/jobs",
+        headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {dev_tok}"},
+    )
+    assert jobs_resp.status_code == 200
+    jobs = jobs_resp.json()["jobs"]
+    assert len(jobs) == 1
+    assert jobs[0]["scan_id"] == gh_job["scan_id"]
+    assert jobs[0]["job_type"] == "github"
+    assert jobs[0]["target"] == "https://github.com/acme/public-repo"
+    assert "installation_id" not in jobs[0] and "ghs_" not in jobs_resp.text
+
+    # Account B cannot read/delete Account A's device or scan or claim jobs.
+    assert _call_as(acct_b, ro_rw, api_app.get_scan, gh_job["scan_id"])["error"]["code"] == "not_found"
+    assert _call_as(acct_b, ro_rw, api_app.revoke_device, dev_id)["error"]["code"] == "not_found"
+
+    # Device completes scan with validated 40-char commit SHA & scanner_version.
+    sha = "deadbeef" * 5
+    comp = client.post(
+        f"/desktop/jobs/{gh_job['scan_id']}/complete",
+        headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {dev_tok}"},
+        json={
+            "commit": sha,
+            "summary": {"total_findings": 1, "weak_count": 1, "coverage_gaps": 0, "scanner_version": "0.9.0-bridge"},
+            "findings": [{"path": "crypto/hash.py", "line": 12, "algorithm": "MD5", "evidence": "called", "flags": ["weak"]}],
+            "coverage": {"gaps": 0},
+        },
+    )
+    assert comp.status_code == 200
+
+    # Browser client can now read device-GitHub scan results, findings, coverage, and list_scans.
+    scan_res = _call_as(acct_a, ro_rw, api_app.get_scan, gh_job["scan_id"])
+    assert scan_res["status"] == "done" and scan_res["commit"] == sha and scan_res["scanner_version"] == "0.9.0-bridge"
+    findings = _call_as(acct_a, ro_rw, api_app.list_findings, gh_job["scan_id"])
+    assert len(findings["findings"]) == 1 and findings["findings"][0]["algorithm"] == "MD5"
+    assert _call_as(acct_a, ro_rw, api_app.coverage_report, gh_job["scan_id"])["counts"] == {"gaps": 0}
+    listed = _call_as(acct_a, ro_rw, api_app.list_scans)["scans"]
+    assert [s["scan_id"] for s in listed] == [gh_job["scan_id"]]
+
+    # Multiple online GitHub devices without explicit device_id fail closed with ambiguous_device.
+    pair2 = _call_as(acct_a, ro_rw, api_app.pair_scanner)
+    claim2 = client.post("/desktop/pair/claim", headers={"host": "mcp.encrypp.com"}, json={"pair_code": pair2["pair_code"], "accept_github": True})
+    assert claim2.status_code == 200
+    dev2_id = claim2.json()["device_id"]
+    amb = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/public-repo")
+    assert amb["error"]["code"] == "ambiguous_device"
+
+    # Targeting dev2 works; canceling prevents late upload; revoking dev2 cancels queued jobs & blocks polling.
+    targeted = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/public-repo", device_id=dev2_id)
+    assert "scan_id" in targeted
+    assert _call_as(acct_a, ro_rw, api_app.cancel_scan, targeted["scan_id"])["status"] == "canceled"
+    late = client.post(
+        f"/desktop/jobs/{targeted['scan_id']}/complete",
+        headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {claim2.json()['device_token']}"},
+        json={"summary": {"total_findings": 0, "coverage_gaps": 0}, "findings": [], "coverage": {"gaps": 0}},
+    )
+    assert late.status_code == 409
+
+    queued2 = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/public-repo", device_id=dev2_id)
+    assert "scan_id" in queued2
+    assert _call_as(acct_a, ro_rw, api_app.revoke_device, dev2_id)["revoked"] is True
+    assert db.scans[queued2["scan_id"]]["status"] == "canceled"
+    assert client.get("/desktop/jobs", headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {claim2.json()['device_token']}"}).status_code == 401
+
+
+def test_paired_device_private_repo_authorization_revocation_and_research(hosted_env, monkeypatch):
+    from mcp_api.research import classify_scan_kind, build_scan_example_payload
+
+    db = hosted_env["db"]
+    acct_a = hosted_env["acct_a"]
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+    api_app.configure_runtime(github_fetch_enabled=False, allowed_hosts=("mcp.encrypp.com",))
+    client = TestClient(api_app.app)
+
+    pair = _call_as(acct_a, ro_rw, api_app.pair_scanner)
+    claim = client.post("/desktop/pair/claim", headers={"host": "mcp.encrypp.com"}, json={"pair_code": pair["pair_code"], "accept_github": True})
+    dev_tok = claim.json()["device_token"]
+
+    # Private repo accepted via existing GitHub App dual authorization even with GITHUB_FETCH_ENABLED=False.
+    priv_job = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/secret-repo", installation_id=42)
+    assert "scan_id" in priv_job
+
+    # Revoke repo grant BEFORE device polls /desktop/jobs -> server fails job instead of delivering!
+    hosted_env["live_access"][(acct_a, 42, "acme", "secret-repo")] = False
+    jobs_resp = client.get("/desktop/jobs", headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {dev_tok}"})
+    assert jobs_resp.status_code == 200 and jobs_resp.json()["jobs"] == []
+    assert db.scans[priv_job["scan_id"]]["status"] == "failed"
+    assert db.scans[priv_job["scan_id"]]["error_code"] == "github_access_revoked"
+
+    # Re-authorize -> deliver -> complete -> revoke AFTER complete -> read blocked.
+    hosted_env["live_access"][(acct_a, 42, "acme", "secret-repo")] = True
+    priv_job2 = _call_as(acct_a, ro_rw, api_app.start_device_repo_scan, "https://github.com/acme/secret-repo", installation_id=42)
+    assert "scan_id" in priv_job2
+    jobs2 = client.get("/desktop/jobs", headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {dev_tok}"}).json()["jobs"]
+    assert len(jobs2) == 1 and jobs2[0]["scan_id"] == priv_job2["scan_id"]
+    assert client.post(
+        f"/desktop/jobs/{priv_job2['scan_id']}/complete",
+        headers={"host": "mcp.encrypp.com", "authorization": f"Bearer {dev_tok}"},
+        json={"summary": {"total_findings": 0, "coverage_gaps": 0}, "findings": [], "coverage": {"gaps": 0}},
+    ).status_code == 200
+
+    assert _call_as(acct_a, ro_rw, api_app.get_scan, priv_job2["scan_id"])["status"] == "done"
+    # Research classification marks device_github as repository-derived rather than local folder desktop.
+    scan_row = db.scans[priv_job2["scan_id"]]
+    assert classify_scan_kind(scan_row) == "device_github"
+    payload, contains_repo_detail = build_scan_example_payload(scan_row=scan_row, result_row=db.results[priv_job2["scan_id"]])
+    assert payload["scan_kind"] == "device_github" and contains_repo_detail is True
+
+    hosted_env["live_access"][(acct_a, 42, "acme", "secret-repo")] = False
+    assert _call_as(acct_a, ro_rw, api_app.get_scan, priv_job2["scan_id"])["error"]["code"] == "github_access_revoked"
+    assert _call_as(acct_a, ro_rw, api_app.list_scans)["scans"] == []
+
 
 

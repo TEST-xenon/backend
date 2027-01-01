@@ -204,6 +204,16 @@ def build_lookup_event(
     }
 
 
+def classify_scan_kind(scan_row: Mapping[str, Any] | None) -> str:
+    """Distinguish local folder scans ('desktop') from repository-derived device scans ('device_github')."""
+    if scan_row is None:
+        return "unknown"
+    kind = str(scan_row.get("kind", ""))
+    if kind == "desktop" and scan_row.get("github_repo"):
+        return "device_github"
+    return kind if kind in ("sample", "github", "desktop") else "unknown"
+
+
 def build_finding_filter_event(
     *,
     research_actor_id: str,
@@ -215,7 +225,7 @@ def build_finding_filter_event(
     returned_count: int,
 ) -> dict[str, Any]:
     normalized_algo = " ".join(redact_research_text(algorithm, limit=64).lower().split())[:64] if algorithm else ""
-    kind = scan_kind if scan_kind in ("sample", "github", "desktop") else "unknown"
+    kind = scan_kind if scan_kind in ("sample", "github", "desktop", "device_github") else "unknown"
     return {
         "research_actor_id": research_actor_id,
         "day": datetime.now(timezone.utc).date().isoformat(),
@@ -265,9 +275,10 @@ def build_scan_example_payload(
         if key in summary_raw:
             safe_summary[key] = scrub_research_value(summary_raw[key])
 
+    classified_kind = classify_scan_kind(scan_row)
     payload: dict[str, Any] = {
         "submission_type": "scan_example",
-        "scan_kind": str(scan_row.get("kind", "")),
+        "scan_kind": classified_kind,
         "summary": safe_summary,
         "contains_source_code": False,
         "contains_proprietary_rules": False,
@@ -276,9 +287,7 @@ def build_scan_example_payload(
     if clean_note:
         payload["note"] = clean_note
 
-    contains_repo_detail = False
-    if scan_row.get("kind") == "github":
-        contains_repo_detail = True
+    contains_repo_detail = bool(classified_kind in ("github", "device_github"))
 
     if include_coverage:
         cov = result_row.get("coverage") if isinstance(result_row.get("coverage"), Mapping) else {}
@@ -355,8 +364,9 @@ def build_detection_feedback_payload(
 
     contains_repo_detail = False
     if scan_row is not None:
-        payload["scan_kind"] = str(scan_row.get("kind", ""))
-        if scan_row.get("kind") == "github":
+        classified_kind = classify_scan_kind(scan_row)
+        payload["scan_kind"] = classified_kind
+        if classified_kind in ("github", "device_github"):
             contains_repo_detail = True
         if result_row is not None:
             findings = result_row.get("findings") if isinstance(result_row.get("findings"), list) else []
@@ -419,7 +429,7 @@ def build_conversation_example_payload(
     clean_note = redact_research_text(note, limit=500).strip()
     if clean_note:
         payload["note"] = clean_note
-    return payload, bool(scan_kind == "github")
+    return payload, bool(scan_kind in ("github", "device_github"))
 
 
 def enqueue_outbox_event(

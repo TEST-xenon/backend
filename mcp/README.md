@@ -4,15 +4,21 @@
 tests, operational scripts, and production Compose deployment template.
 
 This service always runs on Encrypp infrastructure:
-- **Browser agents** connect to hosted MCP to scan authorized GitHub repositories.
-- **Desktop agents** connect to hosted MCP; local folder scans run through the
-  installed scanner's outbound desktop bridge (there is no local STDIO MCP server).
+- **Browser agents** connect to hosted MCP to list/pair a user's scanner
+  (`pair_scanner` / `pair_desktop`), trigger paired-device GitHub scans
+  (`start_device_repo_scan`), or (when enabled) run Oracle-hosted GitHub scans
+  (`start_scan`). Browser clients never see local folder IDs or folder results.
+- **Desktop agents** connect to hosted MCP; approved local folder scans
+  (`start_local_scan`) and paired-device GitHub scans run through the
+  installed scanner's outbound desktop bridge (`desktop-connect`, zero local
+  STDIO MCP server).
 - **Authentication** uses Supabase OAuth 2.1 (Google and GitHub sign-in).
 - **Public GitHub repositories** can be scanned without a GitHub App
-  installation. The fetcher verifies anonymous access at submission, job start,
-  and result read; the scan is still tied to the authenticated Encrypp account.
+  installation. Anonymous access is verified at submission, before job delivery
+  or hosted fetch, and at result read; scans remain account-scoped.
 - **Private GitHub repositories** require dual authorization: both the user and
-  the Encrypp GitHub App must have access to the repository.
+  the Encrypp GitHub App must have access to the repository (no GitHub App
+  tokens are ever sent to paired desktop scanners).
 
 For local developer testing on `127.0.0.1:8090`, use the separate sibling folder
 [`../mcp-development/`](../mcp-development/README.md). Production MCP must run

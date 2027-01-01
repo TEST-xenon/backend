@@ -28,7 +28,7 @@ _BIDI_CHARS = frozenset(
 # server-side tool policy (browser vs. desktop allowlist, active account status,
 # and GitHub repository grants) rather than imaginary custom OAuth tool scopes.
 SUPABASE_IDENTITY_SCOPES: tuple[str, ...] = ("openid", "email", "profile")
-DESKTOP_ONLY_TOOLS: frozenset[str] = frozenset({"pair_desktop", "start_local_scan"})
+DESKTOP_ONLY_TOOLS: frozenset[str] = frozenset({"start_local_scan"})
 READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "lookup_algorithm",
     "data_status",
@@ -36,13 +36,17 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "list_findings",
     "coverage_report",
     "list_scans",
+    "list_devices",
     "gap_finder",
     "send_feedback",
 })
 SCAN_OR_RESEARCH_TOOLS: frozenset[str] = frozenset({
     "start_scan",
+    "start_device_repo_scan",
+    "pair_scanner",
     "pair_desktop",
     "start_local_scan",
+    "revoke_device",
     "cancel_scan",
     "delete_scan",
     "check_snippet",
