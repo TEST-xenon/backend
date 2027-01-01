@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from urllib.parse import urlparse
+
 import httpx
 import psycopg
 from psycopg.rows import dict_row
@@ -49,11 +51,15 @@ from mcp_api.github_service import (
 )
 from mcp_api.github_target import parse_github_target
 from mcp_api.hosted_wiring import (
+    DESKTOP_ONLY_TOOLS,
     PostgresGrantStore,
     PostgresIdentityStore,
+    build_compat_resource_config_from_env,
     build_resource_config_from_env,
     is_gap_finder_enabled,
     is_github_fetch_enabled,
+    parse_allowed_hosts,
+    parse_supabase_audiences,
     principal_context,
     sanitize_untrusted_text,
 )
@@ -96,14 +102,17 @@ ANALYZER = os.environ.get("ANALYZER_URL", "http://analyzer:8080")
 WORK = Path(os.environ.get("WORK_ROOT", "/work"))
 STATIC_RESEARCH_DIR = Path(__file__).resolve().parent / "static"
 MCP_HTTP_PATH = os.environ.get("MCP_HTTP_PATH", "/api/mcp").strip() or "/api/mcp"
-ALLOWED_HOST = os.environ.get("MCP_ALLOWED_HOST", "127.0.0.1:8090")
+ALLOWED_HOSTS = parse_allowed_hosts(os.environ)
+ALLOWED_HOST = ALLOWED_HOSTS[0]
+MCP_EMBEDDED_WORKER = os.environ.get("MCP_EMBEDDED_WORKER", "true").strip().lower() == "true"
 WORKER_COUNT = max(1, min(8, int(os.environ.get("WORKER_COUNT", "1"))))
 WORKER_LEASE_SECONDS = max(10, min(600, int(os.environ.get("WORKER_LEASE_SECONDS", "60"))))
 WORKER_HEARTBEAT_SECONDS = max(1, min(30, WORKER_LEASE_SECONDS // 3))
 MAX_PER_ACCOUNT_ACTIVE = max(1, min(4, int(os.environ.get("MAX_PER_ACCOUNT_ACTIVE", "1"))))
 MAX_TOTAL_PENDING = max(1, min(200, int(os.environ.get("MAX_TOTAL_PENDING", "20"))))
 MAX_PER_ACCOUNT_PENDING = max(1, min(20, int(os.environ.get("MAX_PER_ACCOUNT_PENDING", "2"))))
-DEFAULT_DAILY_SAMPLE_LIMIT = 20
+MAX_PER_ACCOUNT_DAILY_SCANS = max(1, min(500, int(os.environ.get("MAX_PER_ACCOUNT_DAILY_SCANS", "25"))))
+DEFAULT_DAILY_SAMPLE_LIMIT = MAX_PER_ACCOUNT_DAILY_SCANS
 
 account_context: ContextVar[str | None] = ContextVar("account", default=None)
 calls: dict[str, deque[float]] = defaultdict(deque)
@@ -128,7 +137,10 @@ class _RuntimeState:
     def __init__(self) -> None:
         self.db_factory: Callable[[], Any] = _default_db
         self.auth_mode: str = resolve_auth_mode(os.environ)
+        self.allowed_hosts: tuple[str, ...] = ALLOWED_HOSTS
         self.resource_config: ProtectedResourceConfig | None = build_resource_config_from_env(os.environ)
+        self.compat_resource_config: ProtectedResourceConfig | None = build_compat_resource_config_from_env(os.environ)
+        self.supabase_audiences: tuple[str, ...] = parse_supabase_audiences(os.environ)
         self.supabase_binder: SupabaseAccountBinder | None = None
         self.grant_checker: DualAuthorizationChecker | None = None
         self.github_fetch_enabled: bool = is_github_fetch_enabled(os.environ)
@@ -140,6 +152,7 @@ class _RuntimeState:
         self.research_pseudonym_salt: str | None = None
         self.research_max_outbox_pending: int = max(10, min(10000, int(os.environ.get("MAX_RESEARCH_OUTBOX_PENDING", "500"))))
         self.research_metrics: ResearchMetrics = ResearchMetrics()
+        self.scan_metrics: Counter[str] = Counter()
         self.installation_token_provider: Callable[[int, str, str], str | None] | None = None
         self.github_service: GitHubAppService | None = None
         self.billing_service: StripeBillingService | None = None
@@ -158,7 +171,7 @@ class _RuntimeState:
         self.jwks_cache = JWKSCache(jwks_url=jwks_url, ttl_seconds=600, max_stale_seconds=600)
         self.supabase_binder = SupabaseAccountBinder(
             issuer=issuer,
-            audience=os.environ.get("SUPABASE_AUDIENCE", "authenticated").strip(),
+            audience=self.supabase_audiences,
             jwks_cache=self.jwks_cache,
             identity_store=PostgresIdentityStore(self.db_factory, auto_provision=True),
         )
@@ -199,7 +212,10 @@ def configure_runtime(
     *,
     db_factory: Callable[[], Any] | None = None,
     auth_mode: str | None = None,
+    allowed_hosts: tuple[str, ...] | None = None,
     resource_config: ProtectedResourceConfig | None = None,
+    compat_resource_config: ProtectedResourceConfig | None = None,
+    supabase_audiences: tuple[str, ...] | None = None,
     supabase_binder: SupabaseAccountBinder | None = None,
     grant_checker: DualAuthorizationChecker | None = None,
     github_fetch_enabled: bool | None = None,
@@ -222,8 +238,14 @@ def configure_runtime(
         if auth_mode not in {"invite_key", "supabase"}:
             raise ValueError("Invalid auth_mode")
         _state.auth_mode = auth_mode
+    if allowed_hosts is not None:
+        _state.allowed_hosts = tuple(allowed_hosts)
     if resource_config is not None:
         _state.resource_config = resource_config
+    if compat_resource_config is not None:
+        _state.compat_resource_config = compat_resource_config
+    if supabase_audiences is not None:
+        _state.supabase_audiences = tuple(supabase_audiences)
     if supabase_binder is not None:
         _state.supabase_binder = supabase_binder
     if grant_checker is not None:
@@ -270,6 +292,8 @@ def account() -> str:
 
 
 def _check_tool_scope(tool: str) -> dict[str, Any] | None:
+    if tool in DESKTOP_ONLY_TOOLS and not _desktop_client_allowed():
+        return {"error": {"code": "desktop_client_required", "message": "This tool requires a registered desktop AI client."}}
     return None
 
 
@@ -309,14 +333,37 @@ def authenticate(header: str) -> str | None:
     return principal.account_id if principal else None
 
 
-def authenticate_request(header: str) -> tuple[AuthenticatedAccount | None, int, dict[str, str]]:
+def _resource_config_for_request(
+    *,
+    host: str = "",
+    path: str = "",
+) -> ProtectedResourceConfig | None:
+    compat = _state.compat_resource_config
+    if compat is not None:
+        compat_host = urlparse(compat.resource).netloc
+        if (
+            path == "/.well-known/oauth-protected-resource/api/mcp"
+            or path == "/api/mcp"
+            or (host and host == compat_host)
+        ):
+            return compat
+    return _state.resource_config
+
+
+def authenticate_request(
+    header: str,
+    *,
+    request_host: str = "",
+    request_path: str = "",
+) -> tuple[AuthenticatedAccount | None, int, dict[str, str]]:
     """Authenticate an HTTP Authorization header according to MCP_AUTH_MODE.
 
     Returns ``(principal, http_status_if_denied, response_headers)``.
     Never logs or echoes the raw bearer token.
     """
     mode = _state.auth_mode
-    metadata_url = _state.resource_config.metadata_url if _state.resource_config else None
+    selected_cfg = _resource_config_for_request(host=request_host, path=request_path)
+    metadata_url = selected_cfg.metadata_url if selected_cfg else None
 
     def _oauth_headers(error: str | None = None, scope: str | None = None) -> dict[str, str]:
         if not metadata_url:
@@ -699,12 +746,16 @@ def start_local_scan(folder_id: str) -> dict:
             ).fetchone()
             if folder is None:
                 return {"error": {"code": "desktop_offline", "message": "No paired online scanner has that folder ID."}}
+            quota_error = _enforce_free_daily_quota(conn, UUID(who))
+            if quota_error is not None:
+                return quota_error
             pending = conn.execute(
                 """SELECT count(*) AS n FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id
                    WHERE s.account_id=%s AND s.status IN ('queued','analyzing')""",
                 (UUID(who),),
             ).fetchone()["n"]
             if pending >= MAX_PER_ACCOUNT_PENDING:
+                _state.scan_metrics["saturation_rejections_total"] += 1
                 return {"error": {"code": "queue_full", "message": "Account local scan queue is full."}}
             scan = conn.execute(
                 """INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)
@@ -719,15 +770,35 @@ def start_local_scan(folder_id: str) -> dict:
     return execute("start_local_scan", run, {"folder_id": folder_id})
 
 
-def _enforce_sample_quota(conn, acct_uuid: UUID) -> tuple[UUID | None, int, dict[str, Any] | None]:
-    """Apply resource limits without requiring a paid subscription for MCP tools."""
+def _cleanup_job_checkout(job_id: UUID | str) -> None:
+    """Clean up a job checkout via fetcher (and local work root in standalone tests)."""
+    try:
+        _state.http_client.delete(f"{FETCHER}/jobs/{job_id}", timeout=5)
+    except (httpx.HTTPError, OSError, ValueError):
+        pass
+    local_dir = WORK / str(job_id)
+    if local_dir.is_symlink():
+        local_dir.unlink(missing_ok=True)
+    elif local_dir.exists():
+        shutil.rmtree(local_dir, ignore_errors=True)
+
+
+def _enforce_free_daily_quota(conn, acct_uuid: UUID) -> dict[str, Any] | None:
+    """Apply daily scan limits across all scan kinds without requiring billing."""
     daily = conn.execute(
         "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND created_at>=current_date",
         (acct_uuid,),
     ).fetchone()["n"]
-    if daily >= DEFAULT_DAILY_SAMPLE_LIMIT:
-        return None, MAX_PER_ACCOUNT_PENDING, {"error": {"code": "rate_limited", "message": "Daily scan limit reached."}}
-    return None, MAX_PER_ACCOUNT_PENDING, None
+    if daily >= MAX_PER_ACCOUNT_DAILY_SCANS:
+        _state.scan_metrics["daily_quota_rejections_total"] += 1
+        return {"error": {"code": "rate_limited", "message": "Daily scan limit reached."}}
+    return None
+
+
+def _enforce_sample_quota(conn, acct_uuid: UUID) -> tuple[UUID | None, int, dict[str, Any] | None]:
+    """Apply resource limits without requiring a paid subscription for MCP tools."""
+    quota_error = _enforce_free_daily_quota(conn, acct_uuid)
+    return None, MAX_PER_ACCOUNT_PENDING, quota_error
 
 
 @server.tool(annotations=WRITE, structured_output=True)
@@ -758,12 +829,14 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
                     "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')",
                     (acct_uuid,),
                 ).fetchone()["n"] >= max_queued:
+                    _state.scan_metrics["saturation_rejections_total"] += 1
                     if reservation_id is not None:
                         PostgresUsageLedger.release(conn, reservation_id=reservation_id)
                     return {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
                 if conn.execute(
                     "SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"
                 ).fetchone()["n"] >= MAX_TOTAL_PENDING:
+                    _state.scan_metrics["saturation_rejections_total"] += 1
                     if reservation_id is not None:
                         PostgresUsageLedger.release(conn, reservation_id=reservation_id)
                     return {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
@@ -817,16 +890,21 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
 
             repo_slug = f"{parsed.owner}/{parsed.repo}"
             with db() as conn:
+                quota_error = _enforce_free_daily_quota(conn, acct_uuid)
+                if quota_error is not None:
+                    return quota_error
                 reservation_id = None
                 max_queued = MAX_PER_ACCOUNT_PENDING
                 if conn.execute(
                     "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')",
                     (acct_uuid,),
                 ).fetchone()["n"] >= max_queued:
+                    _state.scan_metrics["saturation_rejections_total"] += 1
                     return {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
                 if conn.execute(
                     "SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"
                 ).fetchone()["n"] >= MAX_TOTAL_PENDING:
+                    _state.scan_metrics["saturation_rejections_total"] += 1
                     return {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
                 row = conn.execute(
                     """INSERT INTO mcp.scans
@@ -1013,7 +1091,7 @@ def delete_scan(scan_id: str) -> dict:
             if row.get("reservation_id") and row["status"] in ("queued", "fetching", "analyzing"):
                 PostgresUsageLedger.release(conn, reservation_id=row["reservation_id"])
             conn.execute("DELETE FROM mcp.scans WHERE id=%s", (row["id"],))
-        shutil.rmtree(WORK / str(row["id"]), ignore_errors=True)
+        _cleanup_job_checkout(row["id"])
         return {"deleted": True}
     return execute("delete_scan", run, {"scan_id": scan_id})
 
@@ -1514,6 +1592,7 @@ def process_one(worker_id: str | None = None) -> bool:
                 (job,),
             )
             _settle_if_present(conn, reservation_id)
+        _state.scan_metrics["scans_done_total"] += 1
     except InterruptedError:
         with db() as conn:
             conn.execute(
@@ -1524,6 +1603,7 @@ def process_one(worker_id: str | None = None) -> bool:
                 (job,),
             )
             _release_if_present(conn, reservation_id)
+        _state.scan_metrics["scans_canceled_total"] += 1
     except (ValueError, KeyError, httpx.HTTPError, psycopg.Error):
         with db() as conn:
             row_now = conn.execute("SELECT cancel_requested_at FROM mcp.scans WHERE id=%s", (job,)).fetchone()
@@ -1536,6 +1616,7 @@ def process_one(worker_id: str | None = None) -> bool:
                     (job,),
                 )
                 _release_if_present(conn, reservation_id)
+                _state.scan_metrics["scans_canceled_total"] += 1
             elif retryable and attempts < max_attempts:
                 backoff_secs = min(300, 5 * (2 ** max(0, attempts - 1)))
                 conn.execute(
@@ -1555,16 +1636,20 @@ def process_one(worker_id: str | None = None) -> bool:
                     (code, job),
                 )
                 _release_if_present(conn, reservation_id)
+                _state.scan_metrics["scans_failed_total"] += 1
     finally:
         stop_event.set()
         hb_thread.join(timeout=2)
-        shutil.rmtree(WORK / str(job), ignore_errors=True)
+        _cleanup_job_checkout(job)
     return True
 
 
 def reap_and_recover() -> int:
-    """Reap expired worker leases and release reservations for terminal scans."""
+    """Reap expired worker leases, release reservations, and purge orphaned checkouts."""
     with db() as conn:
+        expired_rows = conn.execute(
+            "SELECT id FROM mcp.scans WHERE status IN ('fetching', 'analyzing') AND lease_expires_at < now()"
+        ).fetchall()
         reaped = PostgresFairQueue.reap_expired_leases(conn)
         conn.execute(
             """UPDATE mcp.usage_reservations r
@@ -1574,7 +1659,50 @@ def reap_and_recover() -> int:
                   AND r.status = 'reserved'
                   AND s.status IN ('failed', 'canceled', 'deleted')"""
         )
-        return reaped
+    if reaped > 0:
+        _state.scan_metrics["reaped_leases_total"] += reaped
+    for erow in expired_rows:
+        _cleanup_job_checkout(erow["id"])
+    return reaped
+
+
+def recover_interrupted_scans() -> None:
+    """Requeue or fail scans left in active states by an unexpected worker restart."""
+    with db() as conn:
+        interrupted = conn.execute(
+            "SELECT id FROM mcp.scans WHERE status IN ('fetching','analyzing')"
+        ).fetchall()
+        conn.execute(
+            """UPDATE mcp.scans
+                  SET status=CASE
+                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
+                          WHEN attempts<max_attempts THEN 'queued'
+                          ELSE 'failed'
+                      END,
+                      error_code=CASE
+                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
+                          WHEN attempts<max_attempts THEN NULL
+                          ELSE 'scan_failed'
+                      END,
+                      lease_owner=NULL,
+                      lease_expires_at=NULL,
+                      heartbeat_at=NULL,
+                      finished_at=CASE
+                          WHEN cancel_requested_at IS NOT NULL OR attempts>=max_attempts THEN now()
+                          ELSE NULL
+                      END
+                WHERE status IN ('fetching','analyzing')"""
+        )
+        conn.execute(
+            """UPDATE mcp.usage_reservations r
+                  SET status='released', settled_amount=0, updated_at=now()
+                 FROM mcp.scans s
+                WHERE r.scan_id = s.id
+                  AND r.status = 'reserved'
+                  AND s.status IN ('failed', 'canceled', 'deleted')"""
+        )
+    for row in interrupted:
+        _cleanup_job_checkout(row["id"])
 
 
 async def worker(worker_slot: int = 0, shutdown_event: asyncio.Event | None = None) -> None:
@@ -1627,47 +1755,21 @@ async def lifespan(_app: FastAPI):
     if not cfg_check["ok"] and os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging"):
         raise RuntimeError("Invalid hosted startup configuration: " + "; ".join(cfg_check["errors"]))
     _state.load_supabase_from_env()
-    with db() as conn:
-        conn.execute(
-            """UPDATE mcp.scans
-                  SET status=CASE
-                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
-                          WHEN attempts<max_attempts THEN 'queued'
-                          ELSE 'failed'
-                      END,
-                      error_code=CASE
-                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
-                          WHEN attempts<max_attempts THEN NULL
-                          ELSE 'scan_failed'
-                      END,
-                      lease_owner=NULL,
-                      lease_expires_at=NULL,
-                      heartbeat_at=NULL,
-                      finished_at=CASE
-                          WHEN cancel_requested_at IS NOT NULL OR attempts>=max_attempts THEN now()
-                          ELSE NULL
-                      END
-                WHERE status IN ('fetching','analyzing')"""
-        )
-        conn.execute(
-            """UPDATE mcp.usage_reservations r
-                  SET status='released', settled_amount=0, updated_at=now()
-                 FROM mcp.scans s
-                WHERE r.scan_id = s.id
-                  AND r.status = 'reserved'
-                  AND s.status IN ('failed', 'canceled', 'deleted')"""
-        )
     shutdown_event = asyncio.Event()
-    tasks = [asyncio.create_task(worker(i, shutdown_event)) for i in range(WORKER_COUNT)]
+    tasks: list[asyncio.Task] = []
+    if MCP_EMBEDDED_WORKER:
+        recover_interrupted_scans()
+        tasks = [asyncio.create_task(worker(i, shutdown_event)) for i in range(WORKER_COUNT)]
     async with server.session_manager.run():
         yield
     shutdown_event.set()
-    try:
-        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10.0)
-    except asyncio.TimeoutError:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    if tasks:
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10.0)
+        except asyncio.TimeoutError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -1712,8 +1814,10 @@ async def guard(request: Request, call_next):
     host = request.headers.get("host", "")
     origin = request.headers.get("origin")
     probe_paths = ("/healthz", "/readyz")
-    allowed_hosts = (ALLOWED_HOST, "127.0.0.1:8080", "localhost:8080") if request.url.path in probe_paths else (ALLOWED_HOST,)
-    if host not in allowed_hosts or (origin and origin not in ("http://" + ALLOWED_HOST, "https://" + ALLOWED_HOST)):
+    configured_hosts = _state.allowed_hosts or ALLOWED_HOSTS
+    allowed_hosts = (*configured_hosts, "127.0.0.1:8080", "localhost:8080") if request.url.path in probe_paths else configured_hosts
+    allowed_origins = {scheme + h for h in configured_hosts for scheme in ("http://", "https://")}
+    if host not in allowed_hosts or (origin and origin not in allowed_origins):
         return JSONResponse({"error": "invalid_host_or_origin"}, status_code=403)
     if not _state.billing_enabled and (
         request.url.path.startswith("/account/billing/")
@@ -1736,7 +1840,11 @@ async def guard(request: Request, call_next):
         return JSONResponse({"error": "payload_too_large"}, status_code=413)
     if request.url.path.startswith(protected_prefixes):
         key = request.headers.get("authorization", "")
-        principal, status_code, headers = authenticate_request(key)
+        principal, status_code, headers = authenticate_request(
+            key,
+            request_host=host,
+            request_path=request.url.path,
+        )
         if principal is None:
             now = monotonic()
             recent = bad_keys[request.client.host if request.client else "unknown"]
@@ -1747,7 +1855,7 @@ async def guard(request: Request, call_next):
                 await asyncio.sleep(1)
             error_code = "insufficient_scope" if status_code == 403 else "not_authorized"
             return JSONResponse({"error": error_code}, status_code=status_code, headers=headers)
-        if request.scope.get("path") == "/mcp" and MCP_HTTP_PATH != "/mcp":
+        if request.scope.get("path") in ("/mcp", "/api/mcp") and request.scope.get("path") != MCP_HTTP_PATH:
             request.scope["path"] = MCP_HTTP_PATH
         acct_tok = account_context.set(principal.account_id)
         prin_tok = principal_context.set(principal)
@@ -1937,7 +2045,7 @@ def desktop_fail(scan_id: str, req: DesktopJobFailure, request: Request):
 
 @app.get("/readyz")
 def readyz():
-    checks: dict[str, bool] = {"db": False, "fetcher": False, "analyzer": False}
+    checks: dict[str, bool] = {"db": False, "fetcher": False}
     try:
         with db() as conn:
             conn.execute("SELECT 1")
@@ -1949,11 +2057,13 @@ def readyz():
         checks["fetcher"] = r.status_code == 200
     except httpx.HTTPError:
         pass
-    try:
-        r = _state.http_client.get(ANALYZER + "/healthz", timeout=3)
-        checks["analyzer"] = r.status_code == 200
-    except httpx.HTTPError:
-        pass
+    if MCP_EMBEDDED_WORKER:
+        checks["analyzer"] = False
+        try:
+            r = _state.http_client.get(ANALYZER + "/healthz", timeout=3)
+            checks["analyzer"] = r.status_code == 200
+        except httpx.HTTPError:
+            pass
     ok = all(checks.values())
     return JSONResponse({"ready": ok, "checks": checks}, status_code=200 if ok else 503)
 
@@ -1982,6 +2092,22 @@ def metrics(request: Request):
     snap["gap_finder_enabled"] = _state.gap_finder_enabled
     snap["billing_enabled"] = _state.billing_enabled
     snap["research_enabled"] = _state.research_enabled
+    snap["embedded_worker"] = MCP_EMBEDDED_WORKER
+    snap["configured_bounds"] = {
+        "worker_count": WORKER_COUNT,
+        "max_per_account_active": MAX_PER_ACCOUNT_ACTIVE,
+        "max_per_account_pending": MAX_PER_ACCOUNT_PENDING,
+        "max_total_pending": MAX_TOTAL_PENDING,
+        "max_per_account_daily_scans": MAX_PER_ACCOUNT_DAILY_SCANS,
+    }
+    snap["scan_counters"] = {
+        "scans_done_total": int(_state.scan_metrics["scans_done_total"]),
+        "scans_failed_total": int(_state.scan_metrics["scans_failed_total"]),
+        "scans_canceled_total": int(_state.scan_metrics["scans_canceled_total"]),
+        "reaped_leases_total": int(_state.scan_metrics["reaped_leases_total"]),
+        "saturation_rejections_total": int(_state.scan_metrics["saturation_rejections_total"]),
+        "daily_quota_rejections_total": int(_state.scan_metrics["daily_quota_rejections_total"]),
+    }
     snap["research_outbox"] = {
         "pending": int(outbox_counts["pending"]) if outbox_counts else 0,
         "failed": int(outbox_counts["failed"]) if outbox_counts else 0,
@@ -1995,11 +2121,15 @@ def metrics(request: Request):
 @app.get("/.well-known/oauth-protected-resource")
 @app.get("/.well-known/oauth-protected-resource/api/mcp")
 @app.get("/.well-known/oauth-protected-resource/mcp")
-def oauth_protected_resource_metadata():
-    if _state.resource_config is None:
+def oauth_protected_resource_metadata(request: Request):
+    selected = _resource_config_for_request(
+        host=request.headers.get("host", ""),
+        path=request.url.path,
+    )
+    if selected is None:
         return JSONResponse({"error": "oauth_not_enabled"}, status_code=404)
     return JSONResponse(
-        build_protected_resource_metadata(_state.resource_config),
+        build_protected_resource_metadata(selected),
         headers={"Cache-Control": "public, max-age=300"},
     )
 
@@ -2135,7 +2265,7 @@ def delete_account():
             metrics=_state.research_metrics,
         )
     for s in scans:
-        shutil.rmtree(WORK / str(s["id"]), ignore_errors=True)
+        _cleanup_job_checkout(s["id"])
     return {"deleted": True}
 
 
@@ -2636,8 +2766,8 @@ app.mount(
         json_response=True,
         host="127.0.0.1",
         transport_security=TransportSecuritySettings(
-            allowed_hosts=[ALLOWED_HOST],
-            allowed_origins=["http://" + ALLOWED_HOST, "https://" + ALLOWED_HOST],
+            allowed_hosts=list(ALLOWED_HOSTS),
+            allowed_origins=[scheme + h for h in ALLOWED_HOSTS for scheme in ("http://", "https://")],
         ),
     ),
 )

@@ -8,8 +8,8 @@ not establish production readiness.
 ## 1. Host & Trust Boundary
 - [ ] Provision a dedicated Linux VM/host for `encrypp-mcp-prod` **physically separate** from the release signer host.
 - [ ] Configure outbound egress firewall on the `github_egress` Docker network allowing HTTPS (`443`) only to GitHub's published meta IP ranges and explicitly blocking RFC1918, loopback, link-local, and cloud metadata (`169.254.169.254`).
-- [ ] Place TLS termination (e.g., Cloudflare Tunnel / Caddy / Nginx) in front of `api:8080` and set `MCP_ALLOWED_HOST` and `MCP_RESOURCE_URL`.
-- [ ] Copy `.env.production.example` to `.env.production` (do NOT commit secrets).
+- [ ] Place Cloudflare Tunnel (without interactive Access login on MCP OAuth routes) in front of `api:8080` per `docs/CLOUDFLARE_ROUTING.md`, and set `MCP_ALLOWED_HOST`, `MCP_RESOURCE_URL`, and optional `MCP_COMPAT_HOSTS` / `MCP_COMPAT_RESOURCE_URL`.
+- [ ] Copy `.env.production.example` to `.env.production` (do NOT commit secrets). Note that the current Compose stack separates `api`, `worker`, `fetcher`, and `analyzer`, while `fetcher` and `analyzer` still share `checkout:/work`; treat this as process/stage separation rather than per-job VM isolation, and keep `GITHUB_FETCH_ENABLED=false` until host isolation + egress firewalling are verified.
 
 ## 2. Database Secrets & Migrations
 - [ ] Generate strong random passwords into private host secret files (defaults in `compose.production.yml`: `/etc/encrypp/secrets/db_postgres_password`, `/etc/encrypp/secrets/db_api_password`, `/etc/encrypp/secrets/db_admin_password`, or override via `DB_*_HOST_FILE` env vars, `chmod 600`).
@@ -27,8 +27,8 @@ not establish production readiness.
 - [ ] Add `https://encrypp.com/auth/callback` to Supabase Authentication redirect URLs. Host the consent UI at the same origin as `MCP_RESOURCE_URL`.
 - [ ] Verify a first valid Supabase OAuth login creates one active Encrypp account and identity; repeat login resolves to the same account. No paid entitlement or GitHub repository grant is created.
 - [ ] Enable dynamic client registration only when the consent UI is live and pilot access is ready; review registered clients and grants. Verify real client behavior.
-- [ ] Verify RFC 9728 metadata at `https://encrypp.com/.well-known/oauth-protected-resource/api/mcp` and Supabase authorization-server discovery, and confirm `https://encrypp.com/mcp` serves the Connect MCP info page.
-- [ ] Follow `docs/SUPABASE_OAUTH_SETUP.md` for the exact values and optional existing-account migration binding.
+- [ ] Verify RFC 9728 metadata at `https://mcp.encrypp.com/.well-known/oauth-protected-resource/mcp` (and compatibility `https://encrypp.com/.well-known/oauth-protected-resource/api/mcp`) and Supabase authorization-server discovery, and confirm `https://encrypp.com/mcp` serves the Connect MCP website guide.
+- [ ] Follow `docs/SUPABASE_OAUTH_SETUP.md` (including `db/supabase_custom_access_token_hook.sql` before tightening `SUPABASE_AUDIENCE`) for the exact values and optional existing-account migration binding.
 
 ## 4. GitHub App (Minimum Read-Only)
 - [ ] Public-repository scans can be tested without a GitHub App. Keep

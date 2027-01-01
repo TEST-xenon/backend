@@ -184,3 +184,40 @@ def test_run_isolated_process_and_timeout(tmp_path: Path) -> None:
             timeout_seconds=1,
         )
     assert exc.value.code == "scan_timed_out"
+
+
+def test_fetcher_cleanup_and_symlink_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(fetcher_app, "WORK", work)
+    client = TestClient(fetcher_app.app)
+
+    jid = str(uuid4())
+    job_dir = work / jid
+    (job_dir / "src").mkdir(parents=True)
+    (job_dir / "src" / "a.py").write_text("import ssl\n", encoding="utf-8")
+
+    # Path traversal cleanup is rejected with 400.
+    assert client.delete("/jobs/not-a-uuid").status_code == 400
+
+    # Valid job cleanup removes checkout cleanly.
+    resp = client.delete(f"/jobs/{jid}")
+    assert resp.status_code == 200
+    assert resp.json() == {"deleted": True}
+    assert not job_dir.exists()
+
+    # Non-regular symlink or escaping files are stripped/rejected.
+    checkout = tmp_path / "sym-src"
+    checkout.mkdir()
+    (checkout / "good.py").write_text("x = 1\n", encoding="utf-8")
+    link = checkout / "evil_link"
+    try:
+        link.symlink_to(tmp_path / "outside")
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows environment")
+    count, _ = sanitize_and_verify_checkout(checkout, max_files=10, max_bytes=1024)
+    assert count == 1
+    assert not link.exists()
+

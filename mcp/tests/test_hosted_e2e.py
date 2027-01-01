@@ -353,6 +353,20 @@ class FakeConn:
             }
             return FakeCursorResult()
 
+        if q.startswith("SELECT id FROM mcp.scans WHERE status IN ('fetching','analyzing')"):
+            rows = [{"id": s["id"]} for s in self._db.scans.values() if s["status"] in ("fetching", "analyzing")]
+            return FakeCursorResult(rows)
+
+        if q.startswith("UPDATE mcp.scans SET status='queued', error_code=NULL"):
+            sid = params[1]
+            rec = self._db.scans.get(str(sid))
+            if rec:
+                rec["status"] = "queued"
+                rec["error_code"] = None
+                rec["lease_owner"] = None
+                rec["lease_expires_at"] = None
+            return FakeCursorResult()
+
         if q.startswith("UPDATE mcp.scans SET status='done'"):
             rec = self._db.scans.get(str(params[0]))
             if rec:
@@ -477,6 +491,10 @@ class FakeHTTP:
             return FakeResponse(200, {"scanner_version": "0.1.0-test", "data_version": "v1", "service_version": "0.1.0"})
         return FakeResponse(404, {})
 
+    def delete(self, url: str, timeout: int = 10):
+        self.calls.append((url, {"method": "DELETE"}))
+        return FakeResponse(200, {"deleted": True})
+
     def post(self, url: str, json: dict[str, Any] | None = None, timeout: int = 10):
         self.calls.append((url, json))
         if url.endswith("/check-public"):
@@ -559,10 +577,20 @@ def hosted_env():
                 grant is None or (grant.status == "active" and grant.repo_granted and grant.revoked_at is None)
             )
 
+    prev = (
+        api_app._state.allowed_hosts,
+        api_app._state.resource_config,
+        api_app._state.compat_resource_config,
+        api_app._state.auth_mode,
+        api_app._state.github_fetch_enabled,
+        api_app._state.http_client,
+    )
     api_app.configure_runtime(
         db_factory=db,
         auth_mode="supabase",
+        allowed_hosts=(ALLOWED_HOST,),
         resource_config=res_cfg,
+        compat_resource_config=None,
         supabase_binder=binder,
         grant_checker=DualAuthorizationChecker(grants),
         github_fetch_enabled=False,
@@ -575,16 +603,26 @@ def hosted_env():
     # Reset rate-limit buckets between tests.
     api_app.calls.clear()
     api_app.bad_keys.clear()
-    return {
-        "priv": priv,
-        "db": db,
-        "acct_a": acct_a,
-        "acct_b": acct_b,
-        "grants": grants,
-        "http": fake_http,
-        "seen_tokens": seen_tokens,
-        "live_access": live_access,
-    }
+    try:
+        yield {
+            "priv": priv,
+            "db": db,
+            "acct_a": acct_a,
+            "acct_b": acct_b,
+            "grants": grants,
+            "http": fake_http,
+            "seen_tokens": seen_tokens,
+            "live_access": live_access,
+        }
+    finally:
+        (
+            api_app._state.allowed_hosts,
+            api_app._state.resource_config,
+            api_app._state.compat_resource_config,
+            api_app._state.auth_mode,
+            api_app._state.github_fetch_enabled,
+            api_app._state.http_client,
+        ) = prev
 
 
 def _call_as(acct_id: str, scopes: frozenset[str], fn, *args, **kwargs):
@@ -834,3 +872,87 @@ def test_migration_and_dockerfiles_cover_new_modules():
     assert "COPY services/fetcher/mcp_fetcher /app/mcp_fetcher" in fetcher_df
     analyzer_df = (MCP_ROOT / "services" / "analyzer" / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY services/analyzer/mcp_analyzer /app/mcp_analyzer" in analyzer_df
+
+
+def test_dual_host_routing_browser_desktop_block_saturation_and_cleanup(hosted_env, monkeypatch):
+    api_app.configure_runtime(
+        github_fetch_enabled=True,
+        allowed_hosts=("mcp.encrypp.com", "encrypp.com"),
+        compat_resource_config=ProtectedResourceConfig(
+            resource="https://encrypp.com/api/mcp",
+            authorization_servers=(ISSUER,),
+            scopes_supported=("openid", "email", "profile"),
+            metadata_url="https://encrypp.com/.well-known/oauth-protected-resource/api/mcp",
+        ),
+        resource_config=ProtectedResourceConfig(
+            resource="https://mcp.encrypp.com/mcp",
+            authorization_servers=(ISSUER,),
+            scopes_supported=("openid", "email", "profile"),
+            metadata_url="https://mcp.encrypp.com/.well-known/oauth-protected-resource/mcp",
+        ),
+    )
+    client = TestClient(api_app.app)
+
+    # RFC 9728 discovery serves host-appropriate metadata without mixing endpoints.
+    m_new = client.get("/.well-known/oauth-protected-resource/mcp", headers={"host": "mcp.encrypp.com"})
+    assert m_new.status_code == 200
+    assert m_new.json()["resource"] == "https://mcp.encrypp.com/mcp"
+    m_compat = client.get("/.well-known/oauth-protected-resource/api/mcp", headers={"host": "encrypp.com"})
+    assert m_compat.status_code == 200
+    assert m_compat.json()["resource"] == "https://encrypp.com/api/mcp"
+
+    # Unapproved host/origin is rejected cleanly.
+    assert client.get("/.well-known/oauth-protected-resource/mcp", headers={"host": "evil.example"}).status_code == 403
+    # Unauthenticated challenge cites matching resource metadata URL.
+    c_new = client.post("/mcp", headers={"host": "mcp.encrypp.com"})
+    assert c_new.status_code == 401
+    assert "https://mcp.encrypp.com/.well-known/oauth-protected-resource/mcp" in c_new.headers["www-authenticate"]
+    c_compat = client.post("/api/mcp", headers={"host": "encrypp.com"})
+    assert c_compat.status_code == 401
+    assert "https://encrypp.com/.well-known/oauth-protected-resource/api/mcp" in c_compat.headers["www-authenticate"]
+
+    # Browser client calling desktop tools is blocked, and cross-account deletion is denied.
+    acct_a = hosted_env["acct_a"]
+    acct_b = hosted_env["acct_b"]
+    ro_rw = frozenset({"mcp:read", "mcp:scan"})
+    monkeypatch.setenv("MCP_DESKTOP_CLIENT_IDS", "desktop-approved")
+
+    from mcp_api.oauth_metadata import AuthenticatedAccount
+    tok = api_app.principal_context.set(AuthenticatedAccount(acct_a, "supabase", ro_rw, "browser-client"))
+    acct_tok = api_app.account_context.set(acct_a)
+    try:
+        assert api_app.pair_desktop()["error"]["code"] == "desktop_client_required"
+        assert api_app.start_local_scan("proj1")["error"]["code"] == "desktop_client_required"
+    finally:
+        api_app.account_context.reset(acct_tok)
+        api_app.principal_context.reset(tok)
+
+    # Queue saturation bound per account + cleanup on worker failure and delete_scan.
+    monkeypatch.setattr(api_app, "MAX_PER_ACCOUNT_PENDING", 1)
+    q_ok = _call_as(acct_a, ro_rw, api_app.start_scan, "https://github.com/acme/secret-repo", installation_id=42)
+    assert "scan_id" in q_ok
+    q_full = _call_as(acct_a, ro_rw, api_app.start_scan, "https://github.com/acme/secret-repo", installation_id=42)
+    assert q_full["error"]["code"] == "queue_full"
+    assert _state_counter_at_least(1)
+
+    # Account B cannot delete Account A's scan.
+    assert _call_as(acct_b, ro_rw, api_app.delete_scan, q_ok["scan_id"])["error"]["code"] == "not_found"
+
+    # Worker failure triggers fetcher checkout cleanup DELETE /jobs/{id}.
+    hosted_env["http"].public_repos.clear()
+    # Force analyzer failure on next process_one.
+    orig_post = hosted_env["http"].post
+
+    def failing_post(url, json=None, timeout=10):
+        if url.endswith("/scan"):
+            raise api_app.httpx.HTTPError("boom")
+        return orig_post(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(hosted_env["http"], "post", failing_post)
+    assert api_app.process_one("worker-crash-test") is True
+    assert any(u.endswith(f"/jobs/{q_ok['scan_id']}") and body == {"method": "DELETE"} for u, body in hosted_env["http"].calls)
+
+
+def _state_counter_at_least(minimum: int) -> bool:
+    return int(api_app._state.scan_metrics["saturation_rejections_total"]) >= minimum
+

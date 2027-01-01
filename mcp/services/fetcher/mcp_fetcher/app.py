@@ -1,6 +1,7 @@
 from pathlib import Path
 from uuid import UUID
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -25,9 +26,31 @@ from mcp_fetcher.github_fetch import (
     validate_ref,
 )
 
+MAX_CONFIGURABLE_FILES = DEFAULT_MAX_FILES
+MAX_CONFIGURABLE_BYTES = DEFAULT_MAX_BYTES
+DEFAULT_HOSTED_MAX_FILES = 50_000
+DEFAULT_HOSTED_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB per-job checkout cap
+_UUID_RE = re.compile(r"^[0-9a-f-]{36}$")
+
 app = FastAPI(docs_url=None, redoc_url=None)
 WORK = Path(os.environ.get("WORK_ROOT", "/work"))
 SAMPLES = Path(os.environ.get("SAMPLE_ROOT", "/samples"))
+
+
+def _configured_max_files() -> int:
+    try:
+        val = int(os.environ.get("FETCH_MAX_FILES", str(DEFAULT_HOSTED_MAX_FILES)))
+    except ValueError:
+        return DEFAULT_HOSTED_MAX_FILES
+    return max(1, min(MAX_CONFIGURABLE_FILES, val))
+
+
+def _configured_max_bytes() -> int:
+    try:
+        val = int(os.environ.get("FETCH_MAX_BYTES", str(DEFAULT_HOSTED_MAX_BYTES)))
+    except ValueError:
+        return DEFAULT_HOSTED_MAX_BYTES
+    return max(1024, min(MAX_CONFIGURABLE_BYTES, val))
 
 
 class CopyRequest(BaseModel):
@@ -42,8 +65,8 @@ class GitHubFetchRequest(BaseModel):
     commit_sha: str | None = Field(default=None, min_length=40, max_length=40)
     ref: str | None = Field(default=None, min_length=1, max_length=200)
     token: str | None = Field(default=None, max_length=256)
-    max_files: int = Field(default=DEFAULT_MAX_FILES, ge=1, le=DEFAULT_MAX_FILES)
-    max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=1, le=DEFAULT_MAX_BYTES)
+    max_files: int = Field(default_factory=lambda: _configured_max_files(), ge=1, le=DEFAULT_MAX_FILES)
+    max_bytes: int = Field(default_factory=lambda: _configured_max_bytes(), ge=1, le=DEFAULT_MAX_BYTES)
     timeout_seconds: int = Field(default=DEFAULT_FETCH_TIMEOUT_SECONDS, ge=5, le=300)
 
 
@@ -242,8 +265,8 @@ def fetch_github(req: GitHubFetchRequest) -> dict[str, object]:
 
         files_seen, bytes_seen = sanitize_and_verify_checkout(
             destination,
-            max_files=req.max_files,
-            max_bytes=req.max_bytes,
+            max_files=min(req.max_files, _configured_max_files()),
+            max_bytes=min(req.max_bytes, _configured_max_bytes()),
         )
         return {
             "status": "fetched",
@@ -268,3 +291,26 @@ def fetch_github(req: GitHubFetchRequest) -> dict[str, object]:
     except Exception:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(500, "fetch_failed") from None
+
+
+@app.delete("/jobs/{job_id}")
+def cleanup_job(job_id: str) -> dict[str, bool]:
+    """Delete a job checkout directory strictly confined under ``WORK``."""
+    try:
+        parsed = str(UUID(job_id))
+    except ValueError:
+        raise HTTPException(400, "invalid_job_id") from None
+    if not _UUID_RE.fullmatch(parsed):
+        raise HTTPException(400, "invalid_job_id")
+    root = WORK.resolve()
+    job_dir = WORK / parsed
+    if job_dir.is_symlink():
+        job_dir.unlink(missing_ok=True)
+        return {"deleted": True}
+    if job_dir.exists():
+        try:
+            job_dir.resolve().relative_to(root)
+        except ValueError:
+            raise HTTPException(400, "path_escape") from None
+        shutil.rmtree(job_dir, ignore_errors=True)
+    return {"deleted": True}

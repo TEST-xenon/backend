@@ -131,7 +131,12 @@ def scan(req: ScanRequest) -> dict:
             workers=2,
         )
         try:
-            result = run_isolated_process(argv, env=build_isolated_env(tmp_path), timeout_seconds=req.timeout_seconds)
+            result = run_isolated_process(
+                argv,
+                env=build_isolated_env(tmp_path),
+                timeout_seconds=req.timeout_seconds,
+                cwd=tmp_path,
+            )
         except IsolationError as exc:
             status = 504 if exc.code == "scan_timed_out" else 500
             raise HTTPException(status, exc.code) from None
@@ -230,7 +235,13 @@ def check_snippet(req: SnippetRequest) -> dict:
             workers=1,
         )
         try:
-            result = run_isolated_process(argv, env=build_isolated_env(tmp_path), timeout_seconds=30)
+            result = run_isolated_process(
+                argv,
+                env=build_isolated_env(tmp_path),
+                timeout_seconds=30,
+                cwd=tmp_path,
+                memory_limit_bytes=1024 * 1024 * 1024,
+            )
         except IsolationError as exc:
             status = 504 if exc.code == "scan_timed_out" else 500
             raise HTTPException(status, exc.code) from None

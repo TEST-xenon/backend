@@ -36,13 +36,30 @@ def validate_startup_config(env: Mapping[str, str]) -> dict[str, Any]:
         if parsed.scheme != "https" or not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
             errors.append("SUPABASE_PROJECT_URL must be the HTTPS origin of one Supabase project.")
         audience = env.get("SUPABASE_AUDIENCE", "authenticated").strip()
-        if audience != "authenticated":
-            errors.append("SUPABASE_AUDIENCE must be authenticated; custom audience hooks are not configured.")
+        if not audience or any(ch.isspace() for ch in audience) or "," in audience:
+            errors.append("SUPABASE_AUDIENCE must be a single non-empty audience identifier or HTTPS URL.")
+        elif audience != "authenticated" and not audience.startswith("https://") and audience != "encrypp-mcp":
+            errors.append("SUPABASE_AUDIENCE must be 'authenticated', 'encrypp-mcp', or an HTTPS MCP resource URL.")
+        elif is_prod and audience == "authenticated":
+            warnings.append(
+                "SUPABASE_AUDIENCE is still set to general 'authenticated'; enable the Supabase custom access-token "
+                "hook and migrate to an Encrypp-MCP-specific audience to reject web session tokens."
+            )
+        transition_raw = env.get("SUPABASE_TRANSITION_AUDIENCES", "").strip()
+        if transition_raw:
+            parts = [p.strip() for p in transition_raw.split(",")]
+            if any(not p or any(ch.isspace() for ch in p) for p in parts):
+                errors.append("SUPABASE_TRANSITION_AUDIENCES must be a comma-separated list of non-empty audience values.")
+            elif is_prod:
+                warnings.append("SUPABASE_TRANSITION_AUDIENCES is set; remove it once custom access-token hook rollout is complete.")
         if is_prod and not env.get("SUPABASE_PUBLISHABLE_KEY", "").strip().startswith("sb_publishable_"):
             errors.append("SUPABASE_PUBLISHABLE_KEY must be a Supabase publishable key for the hosted OAuth consent UI.")
         resource = env.get("MCP_RESOURCE_URL", "").strip()
         if not resource.startswith("https://"):
             errors.append("MCP_RESOURCE_URL must be an HTTPS URL when Supabase auth is enabled.")
+        compat_resource = env.get("MCP_COMPAT_RESOURCE_URL", "").strip()
+        if compat_resource and not compat_resource.startswith("https://"):
+            errors.append("MCP_COMPAT_RESOURCE_URL must be an HTTPS URL when set.")
 
     if is_prod:
         for var, expected in (

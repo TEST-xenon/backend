@@ -24,25 +24,32 @@ _BIDI_CHARS = frozenset(
     "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 )
 
-# Required OAuth scope per MCP tool when authenticated via Auth0.
-# Supabase OAuth currently has no application-defined scopes; account ownership,
-# GitHub grants, and desktop-client identity are checked in the handlers.
-TOOL_SCOPES: dict[str, str] = {
-    "lookup_algorithm": "mcp:read",
-    "data_status": "mcp:read",
-    "get_scan": "mcp:read",
-    "list_findings": "mcp:read",
-    "coverage_report": "mcp:read",
-    "list_scans": "mcp:read",
-    "start_scan": "mcp:scan",
-    "pair_desktop": "mcp:scan",
-    "start_local_scan": "mcp:scan",
-    "cancel_scan": "mcp:scan",
-    "delete_scan": "mcp:scan",
-    "gap_finder": "mcp:read",
-    "check_snippet": "mcp:scan",
-    "send_feedback": "mcp:read",
-}
+# Supabase OAuth issues only standard OIDC identity scopes. Encrypp enforces
+# server-side tool policy (browser vs. desktop allowlist, active account status,
+# and GitHub repository grants) rather than imaginary custom OAuth tool scopes.
+SUPABASE_IDENTITY_SCOPES: tuple[str, ...] = ("openid", "email", "profile")
+DESKTOP_ONLY_TOOLS: frozenset[str] = frozenset({"pair_desktop", "start_local_scan"})
+READ_ONLY_TOOLS: frozenset[str] = frozenset({
+    "lookup_algorithm",
+    "data_status",
+    "get_scan",
+    "list_findings",
+    "coverage_report",
+    "list_scans",
+    "gap_finder",
+    "send_feedback",
+})
+SCAN_OR_RESEARCH_TOOLS: frozenset[str] = frozenset({
+    "start_scan",
+    "pair_desktop",
+    "start_local_scan",
+    "cancel_scan",
+    "delete_scan",
+    "check_snippet",
+    "submit_scan_example",
+    "submit_detection_feedback",
+    "submit_conversation_example",
+})
 
 principal_context: ContextVar[AuthenticatedAccount | None] = ContextVar("principal", default=None)
 
@@ -58,6 +65,30 @@ def sanitize_untrusted_text(value: str, limit: int = 200) -> str:
     return "".join(ch for ch in value if ch.isprintable() and ch not in _BIDI_CHARS)[:limit]
 
 
+def parse_allowed_hosts(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return primary MCP_ALLOWED_HOST plus optional comma-separated MCP_COMPAT_HOSTS."""
+    primary = env.get("MCP_ALLOWED_HOST", "127.0.0.1:8090").strip()
+    compat = env.get("MCP_COMPAT_HOSTS", "").strip()
+    hosts: list[str] = []
+    for raw in [primary, *compat.split(",")]:
+        host = raw.strip()
+        if host and host not in hosts:
+            hosts.append(host)
+    return tuple(hosts) or ("127.0.0.1:8090",)
+
+
+def parse_supabase_audiences(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return primary SUPABASE_AUDIENCE plus optional SUPABASE_TRANSITION_AUDIENCES."""
+    primary = env.get("SUPABASE_AUDIENCE", "authenticated").strip() or "authenticated"
+    extra = env.get("SUPABASE_TRANSITION_AUDIENCES", "").strip()
+    audiences: list[str] = [primary]
+    for raw in extra.split(","):
+        aud = raw.strip()
+        if aud and aud not in audiences:
+            audiences.append(aud)
+    return tuple(audiences)
+
+
 def build_resource_config_from_env(env: Mapping[str, str]) -> ProtectedResourceConfig | None:
     """Build RFC 9728 metadata for the configured hosted OAuth provider."""
     mode = resolve_auth_mode(env)
@@ -66,14 +97,34 @@ def build_resource_config_from_env(env: Mapping[str, str]) -> ProtectedResourceC
     resource = env.get("MCP_RESOURCE_URL", "").strip()
     project_url = env.get("SUPABASE_PROJECT_URL", "").strip().rstrip("/")
     issuer = f"{project_url}/auth/v1" if project_url else ""
-    scopes = ("openid", "email", "profile")
     if not resource or not issuer:
         raise HostedConfigError("MCP_RESOURCE_URL and SUPABASE_PROJECT_URL are required when Supabase auth is enabled.")
     metadata_url = env.get("MCP_RESOURCE_METADATA_URL", "").strip() or derive_metadata_url(resource)
     return ProtectedResourceConfig(
         resource=resource,
         authorization_servers=(issuer,),
-        scopes_supported=scopes,
+        scopes_supported=SUPABASE_IDENTITY_SCOPES,
+        metadata_url=metadata_url,
+    )
+
+
+def build_compat_resource_config_from_env(env: Mapping[str, str]) -> ProtectedResourceConfig | None:
+    """Build optional RFC 9728 metadata for temporary compat endpoint (e.g. encrypp.com/api/mcp)."""
+    mode = resolve_auth_mode(env)
+    if mode == "invite_key":
+        return None
+    compat_resource = env.get("MCP_COMPAT_RESOURCE_URL", "").strip()
+    if not compat_resource:
+        return None
+    project_url = env.get("SUPABASE_PROJECT_URL", "").strip().rstrip("/")
+    issuer = f"{project_url}/auth/v1" if project_url else ""
+    if not issuer:
+        raise HostedConfigError("SUPABASE_PROJECT_URL is required when Supabase auth is enabled.")
+    metadata_url = derive_metadata_url(compat_resource)
+    return ProtectedResourceConfig(
+        resource=compat_resource,
+        authorization_servers=(issuer,),
+        scopes_supported=SUPABASE_IDENTITY_SCOPES,
         metadata_url=metadata_url,
     )
 

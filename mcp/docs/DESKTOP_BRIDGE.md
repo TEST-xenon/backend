@@ -1,6 +1,8 @@
 # Desktop scanner bridge
 
-The MCP endpoint stays on `https://encrypp.com/mcp`. The installed Go scanner
+The human-readable Connect MCP guide is `https://encrypp.com/mcp`. Desktop AI
+clients connect to the hosted MCP protocol endpoint (`https://encrypp.com/api/mcp`
+currently, migrating to `https://mcp.encrypp.com/mcp`). The installed Go scanner
 runs locally and makes outbound HTTPS requests to the server. No local MCP
 listener or inbound firewall port is needed.
 
@@ -34,9 +36,11 @@ listener or inbound firewall port is needed.
    If the scan fails or sharing is declined, it sends a bounded reason code to
    `POST /desktop/jobs/{scan_id}/fail`; no report is uploaded.
 5. The desktop AI client uses `get_scan`, `list_findings`, and
-   `coverage_report` on the hosted MCP endpoint. The server keeps only bounded
-   findings and aggregate coverage for seven days. Source bytes, scanner
-   context, and absolute paths are excluded from stored results.
+   `coverage_report` on the hosted MCP endpoint. Desktop source code stays
+   local and is analyzed locally; only reduced findings you explicitly approve
+   are sent to Encrypp on Oracle (retained up to seven days) and may be
+   returned to your connected AI provider. Source bytes, scanner context, and
+   absolute paths are excluded from stored results.
 
 Browser OAuth client IDs cannot call `pair_desktop` or `start_local_scan`, and
 desktop scan results are hidden from them. An OAuth client ID is a policy

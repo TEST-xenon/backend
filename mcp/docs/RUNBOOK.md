@@ -2,7 +2,7 @@
 
 ## Health & Readiness
 - **Liveness**: `GET /healthz` returns `{"status": "ok"}`.
-- **Readiness**: `GET /readyz` checks DB connectivity, `fetcher /healthz`, and `analyzer /healthz` (`200` when all ready, `503` otherwise).
+- **Readiness**: `GET /readyz` checks DB connectivity and `fetcher /healthz` (plus `analyzer /healthz` when `MCP_EMBEDDED_WORKER=true`; separated `worker` and `analyzer` are monitored via Compose healthchecks) (`200` when ready, `503` otherwise).
 - **Metrics**: `GET /metrics` (loopback-only or `Authorization: Bearer <METRICS_TOKEN>`) returns queue depth, expired leases, oldest queued job age, feature flags, `research_outbox` (`pending`, `failed`, `attempts_total`, `failures_total`, `dropped_total`), and JWKS cache health. Contains zero secrets, URLs, accounts, or code.
 
 ## Database Migrations

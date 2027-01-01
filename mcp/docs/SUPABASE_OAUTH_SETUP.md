@@ -1,6 +1,9 @@
 # Supabase OAuth setup for Encrypp hosted MCP
 
-`https://encrypp.com/api/mcp` is Encrypp's hosted MCP protocol endpoint (`https://encrypp.com/mcp` serves the user-facing Connect MCP information page). The linked Supabase
+`https://encrypp.com/api/mcp` is Encrypp's current hosted MCP protocol endpoint
+during migration toward `https://mcp.encrypp.com/mcp` (see `CLOUDFLARE_ROUTING.md`),
+while `https://encrypp.com/mcp` serves the human-readable Connect MCP page.
+The consent UI stays at `https://encrypp.com/oauth/consent`. The linked Supabase
 organization URL is an administration URL, **not** an OAuth issuer or project
 URL. The project must be selected inside the organization before configuration.
 
@@ -18,13 +21,51 @@ URL. The project must be selected inside the organization before configuration.
 The production environment needs:
 
 ```dotenv
+# Pre-hook current setting (default):
+MCP_HTTP_PATH=/api/mcp
 MCP_ALLOWED_HOST=encrypp.com
+MCP_COMPAT_HOSTS=
 MCP_RESOURCE_URL=https://encrypp.com/api/mcp
+MCP_COMPAT_RESOURCE_URL=
 MCP_AUTH_MODE=supabase
 SUPABASE_PROJECT_URL=https://<project-ref>.supabase.co
 SUPABASE_PUBLISHABLE_KEY=sb_publishable_<project-key>
 SUPABASE_AUDIENCE=authenticated
+SUPABASE_TRANSITION_AUDIENCES=
 ```
+
+Target post-migration setting (once `mcp.encrypp.com` DNS/Tunnel and the
+custom access-token hook below are live):
+
+```dotenv
+MCP_HTTP_PATH=/mcp
+MCP_ALLOWED_HOST=mcp.encrypp.com
+MCP_COMPAT_HOSTS=encrypp.com
+MCP_RESOURCE_URL=https://mcp.encrypp.com/mcp
+MCP_COMPAT_RESOURCE_URL=https://encrypp.com/api/mcp
+MCP_AUTH_MODE=supabase
+SUPABASE_PROJECT_URL=https://<project-ref>.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_<project-key>
+SUPABASE_AUDIENCE=https://mcp.encrypp.com/mcp
+```
+
+## Encrypp-MCP-Specific Token Audience (Custom Access Token Hook)
+
+By default, Supabase sets `"aud": "authenticated"` on both normal web logins
+and OAuth 2.1 tokens. To reject website/other-app tokens from MCP without
+breaking active clients before the issuer is configured, apply
+`db/supabase_custom_access_token_hook.sql` in this exact order:
+
+1. Keep `SUPABASE_AUDIENCE=authenticated` until the hook is enabled in Supabase.
+2. Run `db/supabase_custom_access_token_hook.sql` in the Supabase SQL Editor
+   and enable `public.encrypp_mcp_access_token_hook` under **Authentication > Hooks > Customize Access Token (JWT)**.
+   The hook sets `aud = "https://mcp.encrypp.com/mcp"` only when `claims.client_id`
+   is present (OAuth 2.1 AI clients), leaving regular web tokens at `"authenticated"`.
+3. Deploy `mcp_api` + `worker` with `SUPABASE_AUDIENCE=https://mcp.encrypp.com/mcp`
+   and `SUPABASE_TRANSITION_AUDIENCES=authenticated` while existing short-lived
+   OAuth tokens expire.
+4. Confirm freshly issued OAuth tokens carry `"aud": "https://mcp.encrypp.com/mcp"`.
+5. Remove `SUPABASE_TRANSITION_AUDIENCES` so non-MCP / website tokens are rejected.
 
 The project URL must be an origin with no path. Encrypp derives the exact
 issuer `https://<project-ref>.supabase.co/auth/v1` and JWKS URL from it.
@@ -129,8 +170,10 @@ multiple Encrypp accounts.
 
 ## Verification
 
-- `https://encrypp.com/.well-known/oauth-protected-resource/api/mcp` advertises
-  the Supabase issuer and the Encrypp resource URL (`https://encrypp.com/api/mcp`).
+- `https://mcp.encrypp.com/.well-known/oauth-protected-resource/mcp` (and
+  compatibility `https://encrypp.com/.well-known/oauth-protected-resource/api/mcp`)
+  advertise the Supabase issuer and the matching Encrypp resource URL, listing
+  only standard identity scopes (`openid`, `email`, `profile`).
 - `https://<project-ref>.supabase.co/.well-known/oauth-authorization-server/auth/v1`
   provides OAuth discovery.
 - A valid Supabase OAuth access token creates or finds an active account and can

@@ -21,8 +21,15 @@ on infrastructure separate from `../oss-build/` (release signing).
 ## Implementation status
 
 - **Implemented**:
-  - Hosted MCP HTTP API (`services/api/`), repository fetcher (`services/fetcher/`),
-    and isolated offline analyzer (`services/analyzer/`).
+- `https://mcp.encrypp.com/mcp` *(planned canonical endpoint)* and `https://encrypp.com/api/mcp` *(current compatibility endpoint)* are separate from the human-readable guide at `https://encrypp.com/mcp`.
+- **Stage/process-separated services:**
+  - Hosted MCP HTTP API (`services/api/`: HTTP, auth, queue submission, NO `/work` mount, NO Docker socket).
+  - Dedicated scan & outbox worker (`python -m mcp_api.worker`: orchestrates `fetcher` -> `analyzer` without public HTTP ingress).
+  - Repository fetcher (`services/fetcher/`: bounded exact-commit shallow git clone + SSRF/path checks).
+  - Offline analyzer (`services/analyzer/`: bounded offline scanner subprocesses).
+  - Because `fetcher` and `analyzer` still share a bounded tmpfs `checkout:/work` volume inside long-running containers rather than per-job containers/microVMs, this provides process/stage separation—not per-job container isolation—and `GITHUB_FETCH_ENABLED` stays `false` by default.
+- **Desktop privacy:** desktop folder source is analyzed locally; only reduced findings you approve are sent to Oracle and may be returned to your AI provider.
+- **Capacity bounds vs connected users:** `compose.production.yml` configures `WORKER_COUNT=2`, `MAX_PER_ACCOUNT_ACTIVE=1`, `MAX_PER_ACCOUNT_PENDING=2`, `MAX_TOTAL_PENDING=50`, and `MAX_PER_ACCOUNT_DAILY_SCANS=25` for concurrent/queued hosted scans. These are configuration bounds, not benchmarked capacity claims, and are separate from the number of connected OAuth users.
   - Supabase OAuth 2.1 JWT verification (`RS256` / `ES256`), JWKS caching, RFC 9728
     Protected Resource Metadata, and automatic account binding (`mcp.identities`).
   - Anonymous public-repository checks and GitHub App dual authorization for
@@ -59,11 +66,14 @@ private keys.
 
 - **Required in production**: `ENCRYPP_ENV=production`, `MCP_ALLOWED_HOST`,
   `MCP_RESOURCE_URL`, `MCP_AUTH_MODE=supabase`, `SUPABASE_PROJECT_URL`,
-  `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_AUDIENCE=authenticated`, and host paths
-  for required `*_HOST_FILE` secrets (`DB_POSTGRES_PASSWORD_HOST_FILE`,
+  `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_AUDIENCE` (`authenticated` before enabling
+  `db/supabase_custom_access_token_hook.sql`, or `https://mcp.encrypp.com/mcp`
+  after hook rollout), and host paths for required `*_HOST_FILE` secrets (`DB_POSTGRES_PASSWORD_HOST_FILE`,
   `DB_API_PASSWORD_HOST_FILE`, `DB_ADMIN_PASSWORD_HOST_FILE`,
   `METRICS_TOKEN_HOST_FILE`).
-- **Optional**: `MCP_DESKTOP_CLIENT_IDS`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`,
+- **Optional / migration**: `MCP_HTTP_PATH`, `MCP_COMPAT_HOSTS`,
+  `MCP_COMPAT_RESOURCE_URL`, `SUPABASE_TRANSITION_AUDIENCES`,
+  `MCP_DESKTOP_CLIENT_IDS`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`,
   `GITHUB_APP_CALLBACK_URL`, `GITHUB_APP_*_HOST_FILE`,
   `GITHUB_TOKEN_ENCRYPTION_KEY_HOST_FILE`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_TEAM`.
 - **Fail-closed flags (default `false`)**: `GITHUB_FETCH_ENABLED`,
