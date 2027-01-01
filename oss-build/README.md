@@ -51,20 +51,19 @@ The publisher runs the tag's code, so a bad dependency there could take the Clou
 - Dry runs need the scanner's rehearsal mode (the only way to accept a throwaway key); the builder treats any warning that mode tolerates as a failure.
 - `publish data` (knowledge data updates) and `publish static` still sign with a key file, not through the signer. Data updates are not part of this chain yet.
 - gitleaks, govulncheck and the race detector run in the scanner's CI, not in this chain.
-- Go (`golang:1.24-bookworm`) and Node (`node:24-bookworm-slim`, Wrangler 4.177.0 needs 22.19+) come from images pinned by tag, not by digest: pin by digest before the real deploy.
+- Go (`golang:1.24-bookworm`), Node (`node:24-bookworm-slim`, Wrangler 4.177.0 needs 22.19+), Python (`python:3.12-slim-bookworm`), `uv` (`0.11.17`), and Postgres (`postgres:16-alpine`) base images are pinned by multi-arch digest in the Dockerfiles and Compose file.
 - Not tried: the real GitHub webhook and API, Cloudflare Pages and Wrangler, the real public repository over SSH, Discord, the Cloudflare Tunnel, the Oracle machine.
 
 ## Run it
 
-```
-python -m venv .venv && .venv/Scripts/activate        # Windows; use .venv/bin/activate elsewhere
-pip install -e libs/common -e services/notifier -e services/gateway -e services/builder -e services/signer -e services/publisher -e services/oss-build pytest pgserver
-python -m pytest                                       # tests, own throwaway Postgres
-python scripts/make-secrets.py                         # creates secrets/ (git-ignored); fill in github_token and the Discord webhooks
-cp .env.example .env                                   # then:  docker compose up -d --build
+```bash
+uv sync --frozen --all-packages --group dev
+.venv/bin/python -m pytest -q                # or .venv\Scripts\python.exe on Windows
+.venv/bin/python scripts/make-secrets.py     # creates secrets/ (git-ignored); fill in github_token and Discord webhooks
+cp .env.example .env                         # then:  docker compose up -d --build
 ```
 
-Dependencies (each one reasoned): `fastapi`+`uvicorn` (the web services, owner decision), `psycopg` (Postgres driver), `httpx` (calls to GitHub, Discord and between services), `pgserver` and `pytest` (tests only). The Docker images are `python:3.12-slim` and `postgres:16-alpine`, pinned by tag, not by digest (pin by digest before the real deploy).
+Dependencies (each one reasoned): `fastapi`+`uvicorn` (the web services, owner decision), `psycopg` (Postgres driver), `httpx` (calls to GitHub, Discord and between services), `pgserver` and `pytest` (tests only). All containers run non-root with `local` rotated logs; see [`../ops/oracle/README.md`](../ops/oracle/README.md) for host daemon log defaults and weekly safe pruning.
 
 ## Where it runs
 

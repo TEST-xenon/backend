@@ -3,16 +3,20 @@
 ## Health & Readiness
 - **Liveness**: `GET /healthz` returns `{"status": "ok"}`.
 - **Readiness**: `GET /readyz` checks DB connectivity, `fetcher /healthz`, and `analyzer /healthz` (`200` when all ready, `503` otherwise).
-- **Metrics**: `GET /metrics` (loopback-only or `Authorization: Bearer <METRICS_TOKEN>`) returns queue depth, expired leases, oldest queued job age, feature flags, and JWKS cache health. Contains zero secrets, URLs, accounts, or code.
+- **Metrics**: `GET /metrics` (loopback-only or `Authorization: Bearer <METRICS_TOKEN>`) returns queue depth, expired leases, oldest queued job age, feature flags, `research_outbox` (`pending`, `failed`, `attempts_total`, `failures_total`, `dropped_total`), and JWKS cache health. Contains zero secrets, URLs, accounts, or code.
 
 ## Database Migrations
 Apply idempotently as `postgres` or `mcp_owner`:
 1. `db/migrations/001_hybrid_mcp.sql`
 2. `db/migrations/002_billing_github_privacy.sql`
 3. `db/migrations/003_desktop_bridge.sql`
+4. `db/migrations/004_research_layer.sql`
+
+Initialize the separate private research database (`research-db`) using `db/research_init/`.
 
 ## Backup & Restore
-- Backup: `./scripts/backup_db.sh` (stores gzipped `pg_dump` under `/var/backups/encrypp-mcp`, prunes backups older than 7 days).
+- Operational DB backup: `./scripts/backup_db.sh` (stores gzipped `pg_dump` under `/var/backups/encrypp-mcp`, 7-day retention).
+- Research DB backup: `./scripts/backup_research_db.sh` (stores gzipped `pg_dump` under `/var/backups/encrypp-research`, 7-day retention).
 - Restore (destructive — requires confirmation): `CONFIRM_RESTORE=yes ./scripts/restore_db.sh /path/to/mcp-<stamp>.sql.gz`.
 
 ## Incident Response

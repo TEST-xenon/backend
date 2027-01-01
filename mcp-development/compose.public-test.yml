@@ -1,0 +1,15 @@
+# Development-only public GitHub fetch test. Never use this override in production.
+# The local Docker network is intentionally unrestricted for this test; hosted
+# deployments must verify the fetcher host egress firewall before enabling it.
+services:
+  api:
+    environment:
+      GITHUB_FETCH_ENABLED: "true"
+  fetcher:
+    build: {context: ../mcp, dockerfile: services/fetcher/Dockerfile.hosted}
+    environment:
+      GITHUB_FETCH_ENABLED: "true"
+    networks: [fetchnet, github_egress]
+
+networks:
+  github_egress: {}

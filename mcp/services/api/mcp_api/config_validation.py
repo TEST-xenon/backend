@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from mcp_api.oauth_metadata import resolve_auth_mode
 from mcp_api.billing import is_billing_enabled
+from mcp_api.research import is_research_enabled
 
 
 def validate_startup_config(env: Mapping[str, str]) -> dict[str, Any]:
@@ -54,11 +55,12 @@ def validate_startup_config(env: Mapping[str, str]) -> dict[str, Any]:
 
     gh_fetch = env.get("GITHUB_FETCH_ENABLED", "false").strip().lower() == "true"
     if gh_fetch:
-        if not env.get("GITHUB_APP_ID", "").strip():
-            errors.append("GITHUB_APP_ID is required when GITHUB_FETCH_ENABLED=true.")
+        app_id = env.get("GITHUB_APP_ID", "").strip()
         pk_file = env.get("GITHUB_APP_PRIVATE_KEY_FILE", "").strip()
-        if not pk_file or not Path(pk_file).is_file():
-            errors.append("GITHUB_APP_PRIVATE_KEY_FILE is missing or unreadable; repository fetch cannot start.")
+        if app_id and (not pk_file or not Path(pk_file).is_file() or Path(pk_file).stat().st_size == 0):
+            errors.append("GITHUB_APP_PRIVATE_KEY_FILE is missing or unreadable; private repository fetch cannot start.")
+        if not app_id:
+            warnings.append("Private repository scanning is unavailable without a GitHub App; public scanning remains available.")
         if not env.get("GITHUB_EGRESS_FIREWALL_VERIFIED", "").strip().lower() == "true" and is_prod:
             errors.append("GITHUB_EGRESS_FIREWALL_VERIFIED=true must be attested before enabling GITHUB_FETCH_ENABLED in production.")
 
@@ -80,6 +82,19 @@ def validate_startup_config(env: Mapping[str, str]) -> dict[str, Any]:
         if is_prod and env.get("STRIPE_API_BASE_URL", "https://api.stripe.com").strip().rstrip("/") != "https://api.stripe.com":
             errors.append("STRIPE_API_BASE_URL must use the official Stripe endpoint in hosted/production mode.")
 
+    research_flag = env.get("RESEARCH_ENABLED", "false").strip().lower()
+    if research_flag not in {"true", "false"}:
+        errors.append("RESEARCH_ENABLED must be true or false.")
+    research_enabled = is_research_enabled(env)
+    if research_enabled:
+        ingest_url = env.get("RESEARCH_INGEST_URL", "http://research-ingest:8080").strip()
+        if not ingest_url.startswith(("http://", "https://")):
+            errors.append("RESEARCH_INGEST_URL must be an internal HTTP/HTTPS URL when RESEARCH_ENABLED=true.")
+        for var in ("RESEARCH_INGEST_TOKEN_FILE", "RESEARCH_PSEUDONYM_SALT_FILE"):
+            path = env.get(var, "").strip()
+            if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
+                errors.append(f"{var} must reference a nonempty file when RESEARCH_ENABLED=true.")
+
     return {
         "ok": len(errors) == 0,
         "environment": deploy_env,
@@ -87,6 +102,7 @@ def validate_startup_config(env: Mapping[str, str]) -> dict[str, Any]:
         "github_fetch_enabled": gh_fetch,
         "gap_finder_enabled": gap_enabled,
         "billing_enabled": billing_enabled,
+        "research_enabled": research_enabled,
         "errors": errors,
         "warnings": warnings,
     }

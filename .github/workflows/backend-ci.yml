@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,65 +14,186 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release-services:
+  mcp-tests-and-compose:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.17"
+          enable-cache: true
+          cache-dependency-glob: "mcp/uv.lock"
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Install release test dependencies
-        working-directory: oss-build
+          python-version: "3.12"
+      - name: Verify MCP lockfile and install isolated dev environment
+        working-directory: mcp
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pytest pgserver cryptography
-          python -m pip install -e libs/common -e services/notifier -e services/gateway -e services/builder -e services/signer -e services/publisher -e services/oss-build
-      - name: Test migrated edge and release integration
-        working-directory: oss-build
-        run: python -m pytest -q tests/test_edge_worker.py services/builder/tests services/publisher/tests
-      - name: Validate production Compose wiring
-        working-directory: oss-build
-        run: docker compose --env-file .env.example config --quiet
-      - name: Check builder image contains edge template
-        working-directory: oss-build
+          uv lock --check
+          uv sync --frozen --all-extras --group dev
+      - name: Generate disposable local dev secrets for Compose validation
+        run: mcp/.venv/bin/python mcp-development/scripts/make-secrets.py
+      - name: Validate development and production Compose specs
         run: |
-          docker build -f services/builder/Dockerfile -t encrypp-builder-ci .
-          docker run --rm --entrypoint node encrypp-builder-ci /app/edge/test.mjs
-      - name: Check publisher image contains edge template
-        working-directory: oss-build
+          docker compose -f mcp-development/compose.yml config -q
+          MCP_ALLOWED_HOST=encrypp.com \
+          MCP_RESOURCE_URL=https://encrypp.com/api/mcp \
+          SUPABASE_PROJECT_URL=https://example.supabase.co \
+          SUPABASE_PUBLISHABLE_KEY=sb_publishable_example \
+          DB_POSTGRES_PASSWORD_HOST_FILE=./.research-disabled-secret \
+          DB_API_PASSWORD_HOST_FILE=./.research-disabled-secret \
+          DB_ADMIN_PASSWORD_HOST_FILE=./.research-disabled-secret \
+          METRICS_TOKEN_HOST_FILE=./.research-disabled-secret \
+          docker compose -f mcp/compose.production.yml config -q
+      - name: Run MCP unit and integration test suite
+        working-directory: mcp
         run: |
-          docker build -f services/publisher/Dockerfile -t encrypp-publisher-ci .
-          docker run --rm --entrypoint node encrypp-publisher-ci /app/edge/test.mjs
+          .venv/bin/python -m pytest tests -q
+          .venv/bin/python -c "from mcp_errors import ErrorCode, ERROR_REGISTRY; assert set(ErrorCode) == set(ERROR_REGISTRY)"
+          .venv/bin/python -c "import sys; sys.path.insert(0,'services/api'); from mcp_api.config_validation import validate_startup_config; r=validate_startup_config({'ENCRYPP_ENV':'local'}); assert r['ok'] and not r['research_enabled'], r"
 
-  feedback-worker:
+  postgres-schema-and-docker-build:
     runs-on: ubuntu-latest
+    services:
+      mcp-db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: mcp
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_mcp_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mcp"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      research-db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: research
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_research_postgres_password
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d research"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+      - name: Verify operational DB init, idempotent migrations, and purge
+        env:
+          PGPASSWORD: ci_mcp_postgres_password
+        run: |
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d mcp <<'SQL'
+          CREATE ROLE mcp_owner NOLOGIN;
+          CREATE ROLE api_app LOGIN PASSWORD 'ci_api_pw';
+          CREATE ROLE admin_app LOGIN PASSWORD 'ci_admin_pw';
+          SQL
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d mcp -f mcp/db/init/10-schema.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d mcp -f mcp/db/init/20-functions.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d mcp -f mcp/db/init/30-grants.sql
+          for m in mcp/db/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d mcp -f "$m"
+            psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d mcp -f "$m"
+          done
+          PGPASSWORD=ci_api_pw psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U api_app -d mcp -c "SELECT mcp.purge_expired();"
+      - name: Verify separate private research DB init, isolation, delete_actor_data, and purge
+        env:
+          PGPASSWORD: ci_research_postgres_password
+        run: |
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d research <<'SQL'
+          CREATE ROLE research_owner NOLOGIN;
+          CREATE ROLE research_ingest LOGIN PASSWORD 'ci_ingest_pw';
+          SQL
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d research -f mcp/db/research_init/10-schema.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d research -f mcp/db/research_init/20-functions.sql
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d research -f mcp/db/research_init/30-grants.sql
+          PGPASSWORD=ci_ingest_pw psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U research_ingest -d research -c "SELECT research.purge_expired();" -c "SELECT research.delete_actor_data('0123456789abcdef0123456789abcdef01234567');"
+      - name: Build and smoke-check MCP multi-stage Docker images
+        run: |
+          docker buildx build --load -f mcp/services/api/Dockerfile -t encrypp-mcp-api-ci mcp
+          docker buildx build --load -f mcp/services/fetcher/Dockerfile -t encrypp-mcp-fetcher-ci mcp
+          docker buildx build --load -f mcp/services/fetcher/Dockerfile.hosted -t encrypp-mcp-fetcher-hosted-ci mcp
+          docker buildx build --load -f mcp/services/research_ingest/Dockerfile -t encrypp-mcp-research-ingest-ci mcp
+          docker run --rm encrypp-mcp-api-ci python -c "import mcp_api.app, mcp_errors; print('api-ok')"
+          docker run --rm encrypp-mcp-fetcher-ci python -c "import mcp_fetcher.app, mcp_errors; print('fetcher-ok')"
+          docker run --rm encrypp-mcp-fetcher-hosted-ci python -c "import mcp_fetcher.app, mcp_errors; print('fetcher-hosted-ok')"
+          docker run --rm encrypp-mcp-research-ingest-ci python -c "import mcp_research_ingest.app; print('research-ingest-ok')"
+
+  feedback-worker-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: feedback-worker
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
-      - name: Install test dependencies
-        working-directory: feedback-worker
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Test feedback protocol and privacy limits
-        working-directory: feedback-worker
-        run: |
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "feedback-worker/package-lock.json"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: |
           npm test
           npm run typecheck
 
-  hosted-mcp:
+  oss-build-tests:
     runs-on: ubuntu-latest
+    services:
+      pg:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: oss-build
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.17"
+          enable-cache: true
+          cache-dependency-glob: "oss-build/uv.lock"
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - name: Install MCP test dependencies
-        working-directory: mcp
-        run: python -m pip install pytest mcp==2.4.1 fastapi==0.169.1 uvicorn==0.58.0 'psycopg[binary]==3.3.11' httpx==0.29.0 PyJWT==2.15.1 cryptography==51.0.1
-      - name: Test hosted MCP
-        working-directory: mcp
-        run: python -m pytest tests -q
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Verify oss-build lockfile, run tests, and smoke-check all service images
+        env:
+          OSS_BUILD_PG_HOST: 127.0.0.1
+          OSS_BUILD_PG_PORT: "5432"
+        run: |
+          uv lock --check
+          uv sync --frozen --all-packages --group dev
+          .venv/bin/python -m pytest -p no:cacheprovider -q
+          docker compose --env-file .env.example config --quiet
+          docker buildx build --load --build-arg SERVICE=gateway -t encrypp-gateway-ci .
+          docker run --rm encrypp-gateway-ci python -c "import gateway.app; print('gateway-ok')"
+          docker buildx build --load --build-arg SERVICE=notifier -t encrypp-notifier-ci .
+          docker run --rm encrypp-notifier-ci python -c "import notifier.app; print('notifier-ok')"
+          docker buildx build --load --build-arg SERVICE=oss-build -t encrypp-oss-build-ci .
+          docker run --rm encrypp-oss-build-ci python -c "import oss_build.worker; print('oss-build-ok')"
+          docker buildx build --load -f services/signer/Dockerfile -t encrypp-signer-ci .
+          docker run --rm encrypp-signer-ci python -c "import signer.app; print('signer-ok')"
+          docker buildx build --load -f services/builder/Dockerfile -t encrypp-builder-ci .
+          docker run --rm --entrypoint node encrypp-builder-ci /app/edge/test.mjs
+          docker buildx build --load -f services/publisher/Dockerfile -t encrypp-publisher-ci .
+          docker run --rm --entrypoint node encrypp-publisher-ci /app/edge/test.mjs

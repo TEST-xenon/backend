@@ -1,0 +1,16 @@
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #f7f8f6; color: #222522; }
+.container { max-width: 780px; margin: 36px auto; padding: 24px; background: #fff; border: 1px solid #d8dcd6; border-radius: 10px; }
+h1 { margin: 0 0 8px; font-size: 24px; }
+h2 { margin: 24px 0 8px; font-size: 17px; }
+.subtitle { color: #555; margin: 0 0 20px; }
+.meta { display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; margin: 0 0 16px; font-size: 14px; }
+.meta dt { font-weight: 600; color: #444; }
+.meta dd { margin: 0; word-break: break-all; }
+pre { background: #151715; color: #f1f2ef; padding: 14px; border-radius: 8px; overflow: auto; max-height: 420px; font-size: 13px; }
+.checkbox-row { display: flex; gap: 10px; align-items: flex-start; margin: 16px 0; padding: 12px; background: #fff6f0; border: 1px solid #fa6838; border-radius: 6px; font-size: 14px; }
+.actions { display: flex; gap: 12px; margin-top: 18px; }
+button { padding: 10px 16px; border: 0; border-radius: 6px; cursor: pointer; font-weight: 600; }
+button.primary { background: #222522; color: #f7f8f6; }
+button.danger { background: #e8e8e6; color: #7a1c1c; }
+#auth-box { margin: 16px 0; display: grid; gap: 8px; max-width: 440px; }
+input[type=password] { padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; }

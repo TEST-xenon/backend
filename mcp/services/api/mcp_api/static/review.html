@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Review Research Submission · Encrypp</title>
+  <link rel="stylesheet" href="/research-ui/review.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>Review Research Submission</h1>
+    <p class="subtitle">Inspect the exact redacted payload below. Nothing enters the private research database until you click confirm.</p>
+    <p id="status" role="status" aria-live="polite">Authenticate with your Encrypp session or Bearer token to load this draft.</p>
+    <section id="auth-box" hidden>
+      <label for="token-input">Bearer access token (local development or manual session)</label>
+      <input id="token-input" type="password" autocomplete="off" placeholder="Paste Bearer token" />
+      <button id="load-btn" type="button">Load Draft</button>
+    </section>
+    <section id="draft-box" hidden>
+      <dl class="meta">
+        <dt>Submission type</dt><dd id="meta-type"></dd>
+        <dt>Consent version</dt><dd id="meta-version"></dd>
+        <dt>Provenance</dt><dd id="meta-provenance"></dd>
+        <dt>Payload SHA-256</dt><dd><code id="meta-sha"></code></dd>
+        <dt>Draft expires</dt><dd id="meta-expires"></dd>
+        <dt>Research retention</dt><dd>180 days (withdrawable/deletable anytime)</dd>
+      </dl>
+      <h2>Exact Payload Preview</h2>
+      <pre id="payload-preview"></pre>
+      <div id="code-approval-box" hidden>
+        <label class="checkbox-row">
+          <input id="code-consent-checkbox" type="checkbox" />
+          <span>I have reviewed the redacted <code>code_context</code> snippet above and explicitly approve storing it for manual research review.</span>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="confirm-btn" type="button" class="primary">Confirm &amp; Submit</button>
+        <button id="cancel-btn" type="button" class="danger">Delete Draft</button>
+      </div>
+    </section>
+  </main>
+  <script src="/research-ui/review.js"></script>
+</body>
+</html>

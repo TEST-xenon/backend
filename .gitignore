@@ -14,6 +14,8 @@ rehearsal/secrets/
 mcp/samples/
 mcp-development/samples/
 mcp/services/analyzer/bin/
+feedback-worker/.dev.vars
+feedback-worker/.wrangler/
 node_modules/
 dist/
 state/

@@ -59,6 +59,22 @@ from mcp_api.hosted_wiring import (
 )
 from mcp_api.jwks_cache import JWKSCache
 from mcp_api.logging_utils import get_audit_logger
+from mcp_api.research import (
+    RESEARCH_CONSENT_VERSION,
+    ResearchMetrics,
+    build_conversation_example_payload,
+    build_detection_feedback_payload,
+    build_finding_filter_event,
+    build_lookup_event,
+    build_scan_example_payload,
+    canonical_payload_hash,
+    derive_resource_origin,
+    enqueue_outbox_event,
+    flush_outbox_batch,
+    is_research_enabled,
+    pseudonymize_account_id,
+    read_secret_file,
+)
 from mcp_api.oauth_metadata import (
     AccountNotBoundError,
     AuthenticatedAccount,
@@ -78,6 +94,8 @@ DB_USER = os.environ.get("DB_USER", "api_app")
 FETCHER = os.environ.get("FETCHER_URL", "http://fetcher:8080")
 ANALYZER = os.environ.get("ANALYZER_URL", "http://analyzer:8080")
 WORK = Path(os.environ.get("WORK_ROOT", "/work"))
+STATIC_RESEARCH_DIR = Path(__file__).resolve().parent / "static"
+MCP_HTTP_PATH = os.environ.get("MCP_HTTP_PATH", "/api/mcp").strip() or "/api/mcp"
 ALLOWED_HOST = os.environ.get("MCP_ALLOWED_HOST", "127.0.0.1:8090")
 WORKER_COUNT = max(1, min(8, int(os.environ.get("WORKER_COUNT", "1"))))
 WORKER_LEASE_SECONDS = max(10, min(600, int(os.environ.get("WORKER_LEASE_SECONDS", "60"))))
@@ -116,6 +134,12 @@ class _RuntimeState:
         self.github_fetch_enabled: bool = is_github_fetch_enabled(os.environ)
         self.gap_finder_enabled: bool = is_gap_finder_enabled(os.environ)
         self.billing_enabled: bool = is_billing_enabled(os.environ)
+        self.research_enabled: bool = is_research_enabled(os.environ)
+        self.research_ingest_url: str = os.environ.get("RESEARCH_INGEST_URL", "http://research-ingest:8080").strip().rstrip("/")
+        self.research_ingest_token: str | None = None
+        self.research_pseudonym_salt: str | None = None
+        self.research_max_outbox_pending: int = max(10, min(10000, int(os.environ.get("MAX_RESEARCH_OUTBOX_PENDING", "500"))))
+        self.research_metrics: ResearchMetrics = ResearchMetrics()
         self.installation_token_provider: Callable[[int, str, str], str | None] | None = None
         self.github_service: GitHubAppService | None = None
         self.billing_service: StripeBillingService | None = None
@@ -157,6 +181,16 @@ class _RuntimeState:
             self.grant_checker = DualAuthorizationChecker(PostgresGrantStore(self.db_factory))
         return self.grant_checker
 
+    def get_research_token(self) -> str:
+        if self.research_ingest_token is not None:
+            return self.research_ingest_token
+        return read_secret_file(os.environ.get("RESEARCH_INGEST_TOKEN_FILE", "/run/secrets/research_ingest_token"))
+
+    def get_research_salt(self) -> str:
+        if self.research_pseudonym_salt is not None:
+            return self.research_pseudonym_salt
+        return read_secret_file(os.environ.get("RESEARCH_PSEUDONYM_SALT_FILE", "/run/secrets/research_pseudonym_salt"))
+
 
 _state = _RuntimeState()
 
@@ -171,6 +205,10 @@ def configure_runtime(
     github_fetch_enabled: bool | None = None,
     gap_finder_enabled: bool | None = None,
     billing_enabled: bool | None = None,
+    research_enabled: bool | None = None,
+    research_ingest_url: str | None = None,
+    research_ingest_token: str | None = None,
+    research_pseudonym_salt: str | None = None,
     installation_token_provider: Callable[[int, str, str], str | None] | None = None,
     github_service: GitHubAppService | None = None,
     billing_service: StripeBillingService | None = None,
@@ -196,6 +234,14 @@ def configure_runtime(
         _state.gap_finder_enabled = bool(gap_finder_enabled)
     if billing_enabled is not None:
         _state.billing_enabled = bool(billing_enabled)
+    if research_enabled is not None:
+        _state.research_enabled = bool(research_enabled)
+    if research_ingest_url is not None:
+        _state.research_ingest_url = research_ingest_url.strip().rstrip("/")
+    if research_ingest_token is not None:
+        _state.research_ingest_token = research_ingest_token
+    if research_pseudonym_salt is not None:
+        _state.research_pseudonym_salt = research_pseudonym_salt
     if installation_token_provider is not None:
         _state.installation_token_provider = installation_token_provider
     if github_service is not None:
@@ -388,14 +434,43 @@ def owned_scan(conn, who: str, scan_id: str):
     return row
 
 
+def _public_repository_access(owner: str, repo: str) -> bool | None:
+    """Return True if anonymously readable, False if not, None if unavailable."""
+    try:
+        response = _state.http_client.post(
+            FETCHER + "/check-public",
+            json={"owner": owner, "repo": repo},
+            timeout=35,
+        )
+    except httpx.HTTPError:
+        return None
+    if response.status_code == 404:
+        return False
+    if response.status_code != 200:
+        return None
+    try:
+        return True if response.json().get("public") is True else None
+    except ValueError:
+        return None
+
+
 def _check_github_read_access(who: str, row, *, online_verified: bool = False) -> dict[str, Any] | None:
     if row["kind"] != "github":
         return None
     installation_id = row.get("installation_id")
     repo_slug = row.get("github_repo") or ""
-    if not installation_id or "/" not in repo_slug:
+    if "/" not in repo_slug:
         return {"error": {"code": "repository_not_authorized", "message": "GitHub repository authorization is missing."}}
     owner, repo = repo_slug.split("/", 1)
+    if installation_id is None:
+        public = _public_repository_access(owner, repo)
+        if public is True:
+            return None
+        if public is False:
+            return {"error": {"code": "repository_not_authorized", "message": "Repository is no longer publicly accessible."}}
+        return {"error": {"code": "revalidation_required", "message": "Public GitHub access could not be revalidated."}}
+    if not installation_id:
+        return {"error": {"code": "repository_not_authorized", "message": "GitHub repository authorization is missing."}}
     if not online_verified:
         try:
             current_access = _state.ensure_github_service().revalidate_repository_access(
@@ -469,6 +544,46 @@ def scan_view(row, result=None):
     return answer
 
 
+def _research_actor(who: str) -> str:
+    return pseudonymize_account_id(who, _state.get_research_salt())
+
+
+def _enqueue_research_event(
+    event_kind: str,
+    payload: dict[str, Any],
+    *,
+    account_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> None:
+    if not _state.research_enabled:
+        return
+    try:
+        with db() as conn:
+            enqueue_outbox_event(
+                conn,
+                event_kind=event_kind,
+                payload=payload,
+                account_id=account_id,
+                idempotency_key=idempotency_key,
+                max_pending=_state.research_max_outbox_pending,
+                metrics=_state.research_metrics,
+            )
+    except (OSError, psycopg.Error):
+        _state.research_metrics.record_dropped()
+
+
+def _review_url(draft_id: UUID) -> str:
+    return f"{derive_resource_origin(os.environ, ALLOWED_HOST)}/research/review/{draft_id}"
+
+
+def _latest_research_opt_in(conn, acct_uuid: UUID) -> bool:
+    row = conn.execute(
+        "SELECT given FROM mcp.consents WHERE account_id=%s AND kind='research' ORDER BY at DESC, id DESC LIMIT 1",
+        (acct_uuid,),
+    ).fetchone()
+    return bool(row and row["given"])
+
+
 server = MCPServer(
     "encrypp-mcp",
     version="0.1.0",
@@ -486,7 +601,7 @@ DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint
 @server.tool(annotations=READ, structured_output=True)
 def lookup_algorithm(name: str) -> dict:
     """Look up one whole algorithm name in the scanner's knowledge base."""
-    def run(_):
+    def run(who):
         if (
             not 1 <= len(name) <= 64
             or not name[0].isalnum()
@@ -495,7 +610,20 @@ def lookup_algorithm(name: str) -> dict:
             return {"error": {"code": "invalid_input", "message": "The algorithm name is invalid."}}
         response = _state.http_client.post(ANALYZER + "/lookup", json={"name": name}, timeout=15)
         response.raise_for_status()
-        return response.json()
+        answer = response.json()
+        if _state.research_enabled:
+            principal = principal_context.get()
+            event = build_lookup_event(
+                research_actor_id=_research_actor(who),
+                raw_term=name,
+                matched=bool(answer.get("found")),
+                matched_algorithm_id=answer.get("id"),
+                auth_method=principal.auth_method if principal else "unknown",
+                client_id=principal.client_id if principal else None,
+                result_type=answer.get("type"),
+            )
+            _enqueue_research_event("lookup_event", event, account_id=who)
+        return answer
     return execute("lookup_algorithm", run, {"name": name})
 
 
@@ -513,6 +641,8 @@ def data_status() -> dict:
             capabilities.append("desktop_bridge")
         if _state.gap_finder_enabled:
             capabilities.append("gap_finder")
+        if _state.research_enabled:
+            capabilities.append("research")
         status.update({
             "contract_version": "1",
             "environment": "hosted_github" if _state.github_fetch_enabled else "hosted_sample",
@@ -520,6 +650,7 @@ def data_status() -> dict:
             "auth_mode": _state.auth_mode,
             "github_fetch_enabled": _state.github_fetch_enabled,
             "gap_finder_enabled": _state.gap_finder_enabled,
+            "research_enabled": _state.research_enabled,
         })
         return status
     return execute("data_status", run)
@@ -601,7 +732,7 @@ def _enforce_sample_quota(conn, acct_uuid: UUID) -> tuple[UUID | None, int, dict
 
 @server.tool(annotations=WRITE, structured_output=True)
 def start_scan(target: str, installation_id: int | None = None, ref: str = "") -> dict:
-    """Queue a scan of a first-party sample (sample:<name>) or an authorized GitHub repo."""
+    """Queue a sample or GitHub scan; private repos require an App installation."""
     def run(who):
         acct_uuid = UUID(who)
         if not isinstance(target, str) or not target or len(target) > 256:
@@ -657,25 +788,32 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
                 validated_ref = parse_github_ref(ref) if ref else ""
             except ValueError as exc:
                 return {"error": {"code": "invalid_input", "message": str(exc)}}
-            if installation_id is None or isinstance(installation_id, bool) or installation_id <= 0:
-                return {"error": {"code": "repository_not_authorized", "message": "A valid GitHub App installation_id is required."}}
-            try:
-                current_access = _state.ensure_github_service().revalidate_repository_access(
-                    account_id=who, installation_id=installation_id,
-                    owner=parsed.owner, repo=parsed.repo,
-                )
-            except GitHubServiceError:
-                return {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
-            if not current_access:
-                return {"error": {"code": "github_access_revoked", "message": "GitHub repository access has been revoked."}}
-            try:
-                _state.ensure_grant_checker().check_at_submit(
-                    account_id=who,
-                    installation_id=installation_id,
-                    target=parsed,
-                )
-            except GitHubAuthorizationError as exc:
-                return {"error": {"code": exc.code, "message": exc.message}}
+            if installation_id is None:
+                public = _public_repository_access(parsed.owner, parsed.repo)
+                if public is False:
+                    return {"error": {"code": "repository_not_authorized", "message": "A GitHub App installation is required for non-public repositories."}}
+                if public is None:
+                    return {"error": {"code": "revalidation_required", "message": "Public GitHub access could not be verified."}}
+            else:
+                if isinstance(installation_id, bool) or installation_id <= 0:
+                    return {"error": {"code": "repository_not_authorized", "message": "A valid GitHub App installation_id is required."}}
+                try:
+                    current_access = _state.ensure_github_service().revalidate_repository_access(
+                        account_id=who, installation_id=installation_id,
+                        owner=parsed.owner, repo=parsed.repo,
+                    )
+                except GitHubServiceError:
+                    return {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
+                if not current_access:
+                    return {"error": {"code": "github_access_revoked", "message": "GitHub repository access has been revoked."}}
+                try:
+                    _state.ensure_grant_checker().check_at_submit(
+                        account_id=who,
+                        installation_id=installation_id,
+                        target=parsed,
+                    )
+                except GitHubAuthorizationError as exc:
+                    return {"error": {"code": exc.code, "message": exc.message}}
 
             repo_slug = f"{parsed.owner}/{parsed.repo}"
             with db() as conn:
@@ -763,7 +901,19 @@ def list_findings(scan_id: str, triage: str = "review", min_severity: str = "inf
             answer = {"source": "scanner", "findings": page, "total": len(matches)}
             if next_offset < len(matches):
                 answer["next_cursor"] = str(next_offset)
-            return answer
+            scan_kind_val = row["kind"]
+        if _state.research_enabled:
+            agg_event = build_finding_filter_event(
+                research_actor_id=_research_actor(who),
+                scan_kind=scan_kind_val,
+                triage=triage,
+                min_severity=min_severity,
+                algorithm=algorithm,
+                total_matches=len(matches),
+                returned_count=len(page),
+            )
+            _enqueue_research_event("finding_filter_aggregate", agg_event, account_id=who)
+        return answer
     return execute(
         "list_findings",
         run,
@@ -951,6 +1101,201 @@ def send_feedback(message: str, verdict: str = "", category: str = "") -> dict:
     return execute("send_feedback", run, {"verdict": verdict, "category": category})
 
 
+def _create_research_draft(
+    conn,
+    *,
+    who: str,
+    submission_type: str,
+    provenance: str,
+    scan_id: UUID | None,
+    finding_id: str | None,
+    contains_code_context: bool,
+    contains_repo_detail: bool,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    payload_sha256 = canonical_payload_hash(payload)
+    row = conn.execute(
+        """INSERT INTO mcp.research_drafts
+           (account_id, submission_type, consent_version, provenance, scan_id, finding_id,
+            contains_code_context, contains_repo_detail, payload, payload_sha256)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           RETURNING id, expires_at""",
+        (
+            UUID(who),
+            submission_type,
+            RESEARCH_CONSENT_VERSION,
+            provenance,
+            scan_id,
+            finding_id or None,
+            contains_code_context,
+            contains_repo_detail,
+            json.dumps(payload),
+            payload_sha256,
+        ),
+    ).fetchone()
+    draft_id = row["id"]
+    return {
+        "status": "pending_user_confirmation",
+        "draft_id": str(draft_id),
+        "review_url": _review_url(draft_id),
+        "payload_sha256": payload_sha256,
+        "requires_web_confirmation": True,
+        "requires_code_context_approval": contains_code_context,
+        "expires_at": row["expires_at"].isoformat(),
+        "exact_payload_preview": payload,
+    }
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def submit_scan_example(
+    scan_id: str,
+    note: str = "",
+    include_findings: bool = True,
+    include_coverage: bool = True,
+    include_relative_paths: bool = False,
+) -> dict:
+    """Draft a bounded, allowlisted scan example for explicit web review and confirmation."""
+    def run(who):
+        if not _state.research_enabled:
+            return {"error": {"code": "not_available", "message": "Research data collection is disabled in this deployment."}}
+        with db() as conn:
+            if not _latest_research_opt_in(conn, UUID(who)):
+                return {"error": {"code": "consent_required", "message": "Explicit research opt-in is required before creating scan examples."}}
+            row = owned_scan(conn, who, scan_id)
+            if row is None:
+                return {"error": {"code": "not_found", "message": "Scan not found."}}
+            denied = _check_github_read_access(who, row)
+            if denied is not None:
+                return denied
+            if row["status"] != "done":
+                return {"error": {"code": "not_ready", "message": "The scan is not finished."}}
+            res = result_for(conn, row["id"])
+            if res is None:
+                return {"error": {"code": "not_ready", "message": "The scan result is unavailable."}}
+            payload, contains_repo_detail = build_scan_example_payload(
+                scan_row=row,
+                result_row=res,
+                note=note,
+                include_findings=include_findings,
+                include_coverage=include_coverage,
+                include_relative_paths=include_relative_paths,
+            )
+            return _create_research_draft(
+                conn,
+                who=who,
+                submission_type="scan_example",
+                provenance="mcp_scan_example",
+                scan_id=row["id"],
+                finding_id=None,
+                contains_code_context=False,
+                contains_repo_detail=contains_repo_detail,
+                payload=payload,
+            )
+    return execute("submit_scan_example", run, {"scan_id": scan_id})
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def submit_detection_feedback(
+    label: str,
+    scan_id: str = "",
+    finding_id: str = "",
+    explanation: str = "",
+    expected_algorithm: str = "",
+    expected_evidence: str = "",
+    code_context: str = "",
+) -> dict:
+    """Draft structured detection feedback (unverified until reviewed) requiring web confirmation."""
+    def run(who):
+        if not _state.research_enabled:
+            return {"error": {"code": "not_available", "message": "Research data collection is disabled in this deployment."}}
+        with db() as conn:
+            row = None
+            res = None
+            parsed_scan_id = None
+            if scan_id:
+                row = owned_scan(conn, who, scan_id)
+                if row is None:
+                    return {"error": {"code": "not_found", "message": "Scan not found."}}
+                denied = _check_github_read_access(who, row)
+                if denied is not None:
+                    return denied
+                parsed_scan_id = row["id"]
+                res = result_for(conn, row["id"]) if row["status"] == "done" else None
+            try:
+                payload, contains_code_context, contains_repo_detail = build_detection_feedback_payload(
+                    label=label,
+                    scan_row=row,
+                    result_row=res,
+                    finding_id=finding_id,
+                    explanation=explanation,
+                    expected_algorithm=expected_algorithm,
+                    expected_evidence=expected_evidence,
+                    code_context=code_context,
+                )
+            except ValueError as exc:
+                return {"error": {"code": "invalid_input", "message": str(exc)}}
+            return _create_research_draft(
+                conn,
+                who=who,
+                submission_type="detection_feedback",
+                provenance="mcp_detection_feedback",
+                scan_id=parsed_scan_id,
+                finding_id=finding_id or None,
+                contains_code_context=contains_code_context,
+                contains_repo_detail=contains_repo_detail,
+                payload=payload,
+            )
+    return execute("submit_detection_feedback", run, {"label": label, "scan_id": scan_id})
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def submit_conversation_example(
+    prompt: str = "",
+    answer: str = "",
+    tool_trace: list[dict[str, Any]] | None = None,
+    scan_id: str = "",
+    note: str = "",
+) -> dict:
+    """Draft an explicitly client-provided conversation example; ordinary AI chats are not captured automatically."""
+    def run(who):
+        if not _state.research_enabled:
+            return {"error": {"code": "not_available", "message": "Research data collection is disabled in this deployment."}}
+        with db() as conn:
+            row = None
+            parsed_scan_id = None
+            if scan_id:
+                row = owned_scan(conn, who, scan_id)
+                if row is None:
+                    return {"error": {"code": "not_found", "message": "Scan not found."}}
+                denied = _check_github_read_access(who, row)
+                if denied is not None:
+                    return denied
+                parsed_scan_id = row["id"]
+            try:
+                payload, contains_repo_detail = build_conversation_example_payload(
+                    prompt=prompt,
+                    answer=answer,
+                    tool_trace=tool_trace,
+                    scan_id=str(parsed_scan_id) if parsed_scan_id else "",
+                    note=note,
+                    scan_kind=str(row["kind"]) if row is not None else "",
+                )
+            except ValueError as exc:
+                return {"error": {"code": "invalid_input", "message": str(exc)}}
+            return _create_research_draft(
+                conn,
+                who=who,
+                submission_type="conversation_example",
+                provenance="mcp_client_explicit",
+                scan_id=parsed_scan_id,
+                finding_id=None,
+                contains_code_context=False,
+                contains_repo_detail=contains_repo_detail,
+                payload=payload,
+            )
+    return execute("submit_conversation_example", run, {"scan_id": scan_id})
+
+
 def _release_if_present(conn, reservation_id) -> None:
     if reservation_id is not None:
         PostgresUsageLedger.release(conn, reservation_id=reservation_id)
@@ -1031,45 +1376,56 @@ def process_one(worker_id: str | None = None) -> bool:
                 raise ValueError("github_fetch_disabled")
             installation_id = row.get("installation_id")
             repo_slug = row.get("github_repo") or ""
-            if not installation_id or "/" not in repo_slug:
+            if "/" not in repo_slug:
                 code = "repository_not_authorized"
                 retryable = False
                 raise ValueError("repository_not_authorized")
             owner, repo = repo_slug.split("/", 1)
-            try:
-                if not _state.ensure_github_service().revalidate_repository_access(
-                    account_id=acct_id, installation_id=int(installation_id), owner=owner, repo=repo,
-                ):
-                    code = "github_access_revoked"
+            token = None
+            if installation_id is None:
+                public = _public_repository_access(owner, repo)
+                if public is not True:
+                    code = "repository_not_authorized" if public is False else "revalidation_required"
                     retryable = False
                     raise ValueError(code)
-                _state.ensure_grant_checker().check_at_start(
-                    account_id=acct_id,
-                    installation_id=int(installation_id),
-                    owner=owner,
-                    repo=repo,
-                )
-            except GitHubServiceError:
-                code = "revalidation_required"
-                retryable = False
-                raise ValueError(code) from None
-            except GitHubAuthorizationError as exc:
-                code = exc.code
-                retryable = False
-                raise ValueError(exc.code) from None
-
-            token = None
-            if _state.installation_token_provider is not None:
-                token = _state.installation_token_provider(int(installation_id), owner, repo)
             else:
-                gh_svc = _state.ensure_github_service()
-                if gh_svc.config.is_app_auth_configured:
-                    try:
-                        token = gh_svc.mint_installation_token(int(installation_id), owner, repo)
-                    except GitHubServiceError as exc:
-                        code = exc.code
+                if not installation_id:
+                    code = "repository_not_authorized"
+                    retryable = False
+                    raise ValueError(code)
+                try:
+                    if not _state.ensure_github_service().revalidate_repository_access(
+                        account_id=acct_id, installation_id=int(installation_id), owner=owner, repo=repo,
+                    ):
+                        code = "github_access_revoked"
                         retryable = False
-                        raise ValueError(exc.code) from None
+                        raise ValueError(code)
+                    _state.ensure_grant_checker().check_at_start(
+                        account_id=acct_id,
+                        installation_id=int(installation_id),
+                        owner=owner,
+                        repo=repo,
+                    )
+                except GitHubServiceError:
+                    code = "revalidation_required"
+                    retryable = False
+                    raise ValueError(code) from None
+                except GitHubAuthorizationError as exc:
+                    code = exc.code
+                    retryable = False
+                    raise ValueError(exc.code) from None
+
+                if _state.installation_token_provider is not None:
+                    token = _state.installation_token_provider(int(installation_id), owner, repo)
+                else:
+                    gh_svc = _state.ensure_github_service()
+                    if gh_svc.config.is_app_auth_configured:
+                        try:
+                            token = gh_svc.mint_installation_token(int(installation_id), owner, repo)
+                        except GitHubServiceError as exc:
+                            code = exc.code
+                            retryable = False
+                            raise ValueError(exc.code) from None
             payload: dict[str, Any] = {
                 "job_id": str(job),
                 "owner": owner,
@@ -1224,6 +1580,7 @@ def reap_and_recover() -> int:
 async def worker(worker_slot: int = 0, shutdown_event: asyncio.Event | None = None) -> None:
     last_purge = 0.0
     last_reap = 0.0
+    last_research = 0.0
     wid = f"{_state.worker_id}-w{worker_slot}"
     while True:
         if shutdown_event is not None and shutdown_event.is_set():
@@ -1233,6 +1590,16 @@ async def worker(worker_slot: int = 0, shutdown_event: asyncio.Event | None = No
             if now - last_reap >= 15:
                 await asyncio.to_thread(reap_and_recover)
                 last_reap = now
+            if _state.research_enabled and worker_slot == 0 and now - last_research >= 5:
+                await asyncio.to_thread(
+                    flush_outbox_batch,
+                    _state.db_factory,
+                    http_client=_state.http_client,
+                    ingest_url=_state.research_ingest_url,
+                    ingest_token=_state.get_research_token(),
+                    metrics=_state.research_metrics,
+                )
+                last_research = now
             if now - last_purge >= 3600:
                 with db() as conn:
                     conn.execute("SELECT mcp.purge_expired()")
@@ -1307,6 +1674,8 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
 AUTH_UI_DIR = Path("/app/auth_ui") if Path("/app/auth_ui").is_dir() else Path(__file__).resolve().parents[3] / "auth-ui" / "dist"
 if AUTH_UI_DIR.is_dir():
     app.mount("/auth-ui", StaticFiles(directory=AUTH_UI_DIR), name="auth-ui")
+if STATIC_RESEARCH_DIR.is_dir():
+    app.mount("/research-ui", StaticFiles(directory=STATIC_RESEARCH_DIR), name="research-ui")
 
 
 @app.get("/oauth/config")
@@ -1351,7 +1720,18 @@ async def guard(request: Request, call_next):
         or request.url.path in ("/account/plans", "/webhooks/stripe")
     ):
         return JSONResponse({"error": "not_found"}, status_code=404)
-    protected_prefixes = ("/mcp", "/account", "/github/connect", "/github/installations", "/github/sync")
+    protected_prefixes = (
+        "/api/mcp",
+        "/mcp",
+        "/account",
+        "/research/consent",
+        "/research/drafts",
+        "/research/submissions",
+        "/research/data",
+        "/github/connect",
+        "/github/installations",
+        "/github/sync",
+    )
     if request.url.path.startswith("/desktop/") and request.headers.get("content-length", "0").isdigit() and int(request.headers.get("content-length", "0")) > 1_000_000:
         return JSONResponse({"error": "payload_too_large"}, status_code=413)
     if request.url.path.startswith(protected_prefixes):
@@ -1367,6 +1747,8 @@ async def guard(request: Request, call_next):
                 await asyncio.sleep(1)
             error_code = "insufficient_scope" if status_code == 403 else "not_authorized"
             return JSONResponse({"error": error_code}, status_code=status_code, headers=headers)
+        if request.scope.get("path") == "/mcp" and MCP_HTTP_PATH != "/mcp":
+            request.scope["path"] = MCP_HTTP_PATH
         acct_tok = account_context.set(principal.account_id)
         prin_tok = principal_context.set(principal)
         try:
@@ -1590,16 +1972,28 @@ def metrics(request: Request):
             return JSONResponse({"error": "metrics_loopback_only"}, status_code=403)
     with db() as conn:
         snap = PostgresFairQueue.metrics_snapshot(conn)
+        outbox_counts = conn.execute(
+            """SELECT count(*) FILTER (WHERE status='pending') AS pending,
+                      count(*) FILTER (WHERE status='failed') AS failed
+                 FROM mcp.research_outbox"""
+        ).fetchone()
     snap["auth_mode"] = _state.auth_mode
     snap["github_fetch_enabled"] = _state.github_fetch_enabled
     snap["gap_finder_enabled"] = _state.gap_finder_enabled
     snap["billing_enabled"] = _state.billing_enabled
+    snap["research_enabled"] = _state.research_enabled
+    snap["research_outbox"] = {
+        "pending": int(outbox_counts["pending"]) if outbox_counts else 0,
+        "failed": int(outbox_counts["failed"]) if outbox_counts else 0,
+        **_state.research_metrics.snapshot(),
+    }
     if _state.jwks_cache is not None:
         snap["jwks"] = _state.jwks_cache.status_snapshot()
     return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/api/mcp")
 @app.get("/.well-known/oauth-protected-resource/mcp")
 def oauth_protected_resource_metadata():
     if _state.resource_config is None:
@@ -1715,14 +2109,392 @@ def logout(request: Request):
 
 @app.delete("/account")
 def delete_account():
-    who = UUID(account())
+    who_str = account()
+    who = UUID(who_str)
+    actor = _research_actor(who_str)
     with db() as conn:
         scans = conn.execute("SELECT id FROM mcp.scans WHERE account_id=%s", (who,)).fetchall()
         conn.execute("SELECT mcp.delete_content_of(%s)", (who,))
+        conn.execute("DELETE FROM mcp.research_outbox WHERE account_id=%s AND event_kind <> 'delete_actor_data'", (who,))
         conn.execute("DELETE FROM mcp.accounts WHERE id=%s", (who,))
+        if _state.research_enabled:
+            enqueue_outbox_event(
+                conn,
+                event_kind="delete_actor_data",
+                payload={"research_actor_id": actor},
+                account_id=None,
+                idempotency_key=f"delete-actor-{actor}-{secrets.token_hex(8)}",
+                metrics=_state.research_metrics,
+            )
+    if _state.research_enabled:
+        flush_outbox_batch(
+            _state.db_factory,
+            http_client=_state.http_client,
+            ingest_url=_state.research_ingest_url,
+            ingest_token=_state.get_research_token(),
+            metrics=_state.research_metrics,
+        )
     for s in scans:
         shutil.rmtree(WORK / str(s["id"]), ignore_errors=True)
     return {"deleted": True}
+
+
+# --- Consent-Based Research Review, Confirmation, Withdrawal & Deletion ---
+
+class ResearchConsentRequest(BaseModel):
+    research_opt_in: bool
+    consent_version: str = Field(default=RESEARCH_CONSENT_VERSION, min_length=1, max_length=64)
+
+
+class ConfirmDraftRequest(BaseModel):
+    confirm: bool
+    payload_sha256: str = Field(min_length=64, max_length=64)
+    confirm_code_context: bool = False
+
+
+@app.get("/research/review/{draft_id}")
+def research_review_page(draft_id: str):
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    try:
+        UUID(draft_id)
+    except ValueError:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    review_html = STATIC_RESEARCH_DIR / "review.html"
+    if not review_html.is_file():
+        return JSONResponse({"error": "review_ui_unavailable"}, status_code=503)
+    return FileResponse(
+        review_html,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+        },
+    )
+
+
+@app.get("/research/consent")
+def research_consent_status():
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    with db() as conn:
+        row = conn.execute(
+            "SELECT given, notice_version, at FROM mcp.consents WHERE account_id=%s AND kind='research' ORDER BY at DESC, id DESC LIMIT 1",
+            (UUID(account()),),
+        ).fetchone()
+    return {
+        "research_enabled": True,
+        "research_opt_in": bool(row and row["given"]),
+        "consent_version": row["notice_version"] if row else RESEARCH_CONSENT_VERSION,
+        "at": row["at"].isoformat() if row else None,
+    }
+
+
+@app.post("/research/consent")
+def update_research_consent(req: ResearchConsentRequest):
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    who_str = account()
+    who = UUID(who_str)
+    version = clean(req.consent_version, 64) or RESEARCH_CONSENT_VERSION
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO mcp.consents(account_id,notice_version,kind,given) VALUES (%s,%s,'research',%s)",
+            (who, version, req.research_opt_in),
+        )
+        if not req.research_opt_in:
+            conn.execute("UPDATE mcp.research_drafts SET status='canceled' WHERE account_id=%s AND status='pending'", (who,))
+    return {"research_opt_in": req.research_opt_in, "consent_version": version}
+
+
+@app.get("/research/drafts")
+def list_research_drafts():
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT id, submission_type, consent_version, provenance, scan_id, finding_id,
+                      contains_code_context, contains_repo_detail, payload_sha256, status,
+                      created_at, expires_at
+                 FROM mcp.research_drafts
+                WHERE account_id=%s AND status='pending' AND expires_at > now()
+                ORDER BY created_at DESC LIMIT 50""",
+            (UUID(account()),),
+        ).fetchall()
+    return {
+        "drafts": [
+            {
+                "draft_id": str(r["id"]),
+                "submission_type": r["submission_type"],
+                "consent_version": r["consent_version"],
+                "provenance": r["provenance"],
+                "scan_id": str(r["scan_id"]) if r["scan_id"] else None,
+                "finding_id": r["finding_id"],
+                "contains_code_context": bool(r["contains_code_context"]),
+                "contains_repo_detail": bool(r["contains_repo_detail"]),
+                "payload_sha256": r["payload_sha256"],
+                "status": r["status"],
+                "review_url": _review_url(r["id"]),
+                "created_at": r["created_at"].isoformat(),
+                "expires_at": r["expires_at"].isoformat(),
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.get("/research/drafts/{draft_id}")
+def get_research_draft(draft_id: str):
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    try:
+        parsed = UUID(draft_id)
+    except ValueError:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    who_str = account()
+    with db() as conn:
+        row = conn.execute(
+            """SELECT * FROM mcp.research_drafts
+                WHERE id=%s AND account_id=%s AND status='pending' AND expires_at > now()""",
+            (parsed, UUID(who_str)),
+        ).fetchone()
+        if row is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        if row.get("scan_id"):
+            scan_row = owned_scan(conn, who_str, str(row["scan_id"]))
+            if scan_row is None:
+                return JSONResponse({"error": "not_found"}, status_code=404)
+            denied = _check_github_read_access(who_str, scan_row)
+            if denied is not None:
+                return JSONResponse(denied, status_code=403)
+    payload = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"])
+    return JSONResponse(
+        {
+            "draft_id": str(row["id"]),
+            "submission_type": row["submission_type"],
+            "consent_version": row["consent_version"],
+            "provenance": row["provenance"],
+            "scan_id": str(row["scan_id"]) if row.get("scan_id") else None,
+            "finding_id": row.get("finding_id"),
+            "contains_code_context": bool(row["contains_code_context"]),
+            "contains_repo_detail": bool(row["contains_repo_detail"]),
+            "payload": payload,
+            "payload_sha256": row["payload_sha256"],
+            "expires_at": row["expires_at"].isoformat(),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/research/drafts/{draft_id}/confirm")
+def confirm_research_draft(draft_id: str, req: ConfirmDraftRequest):
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    if not req.confirm:
+        return JSONResponse({"error": {"code": "confirmation_required", "message": "User confirmation is required."}}, status_code=422)
+    try:
+        parsed = UUID(draft_id)
+    except ValueError:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    who_str = account()
+    who = UUID(who_str)
+    with db() as conn:
+        row = conn.execute(
+            """SELECT * FROM mcp.research_drafts
+                WHERE id=%s AND account_id=%s AND status='pending' AND expires_at > now()
+                FOR UPDATE""",
+            (parsed, who),
+        ).fetchone()
+        if row is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        if not hmac.compare_digest(req.payload_sha256, row["payload_sha256"]):
+            return JSONResponse({"error": {"code": "payload_mismatch", "message": "Confirmed hash does not match draft payload."}}, status_code=409)
+        if row["contains_code_context"] and not req.confirm_code_context:
+            return JSONResponse(
+                {"error": {"code": "code_context_approval_required", "message": "Optional code_context requires explicit approval."}},
+                status_code=422,
+            )
+        if row.get("scan_id"):
+            scan_row = owned_scan(conn, who_str, str(row["scan_id"]))
+            if scan_row is None:
+                return JSONResponse({"error": "not_found"}, status_code=404)
+            denied = _check_github_read_access(who_str, scan_row)
+            if denied is not None:
+                return JSONResponse(denied, status_code=403)
+
+        consented_at = datetime.now(timezone.utc).isoformat()
+        payload_body = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"])
+        actor_id = _research_actor(who_str)
+        submission_id = str(row["id"])
+        idem_key = f"submission-{submission_id}"
+
+        conn.execute(
+            "INSERT INTO mcp.consents(account_id,notice_version,kind,given) VALUES (%s,%s,'research',true)",
+            (who, row["consent_version"]),
+        )
+        conn.execute(
+            "UPDATE mcp.research_drafts SET status='confirmed', confirmed_at=now(), payload='{}'::jsonb WHERE id=%s",
+            (parsed,),
+        )
+        enqueue_outbox_event(
+            conn,
+            event_kind="confirmed_submission",
+            payload={
+                "submission_id": submission_id,
+                "research_actor_id": actor_id,
+                "submission_type": row["submission_type"],
+                "consent_version": row["consent_version"],
+                "consented_at": consented_at,
+                "provenance": row["provenance"],
+                "scan_id": str(row["scan_id"]) if row.get("scan_id") else None,
+                "finding_id": row.get("finding_id"),
+                "code_context_approved": bool(row["contains_code_context"] and req.confirm_code_context),
+                "payload_sha256": row["payload_sha256"],
+                "payload": payload_body,
+                "user_confirmed": True,
+            },
+            account_id=who_str,
+            idempotency_key=idem_key,
+            max_pending=_state.research_max_outbox_pending,
+            metrics=_state.research_metrics,
+        )
+
+    flush_res = flush_outbox_batch(
+        _state.db_factory,
+        http_client=_state.http_client,
+        ingest_url=_state.research_ingest_url,
+        ingest_token=_state.get_research_token(),
+        metrics=_state.research_metrics,
+    )
+    return {
+        "confirmed": True,
+        "submission_id": submission_id,
+        "delivery": "delivered" if flush_res["delivered"] > 0 else "queued",
+    }
+
+
+@app.delete("/research/drafts/{draft_id}")
+def delete_research_draft(draft_id: str):
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    try:
+        parsed = UUID(draft_id)
+    except ValueError:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    with db() as conn:
+        row = conn.execute(
+            "DELETE FROM mcp.research_drafts WHERE id=%s AND account_id=%s RETURNING id",
+            (parsed, UUID(account())),
+        ).fetchone()
+    if row is None:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    return {"deleted": True, "draft_id": draft_id}
+
+
+@app.get("/research/submissions")
+def list_research_submissions():
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    who_str = account()
+    actor = _research_actor(who_str)
+    token = _state.get_research_token()
+    if not _state.research_ingest_url or not token:
+        return JSONResponse({"error": "research_unavailable"}, status_code=503)
+    try:
+        resp = _state.http_client.get(
+            _state.research_ingest_url.rstrip("/") + "/v1/submissions",
+            params={"actor_id": actor},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return JSONResponse({"error": "research_unavailable"}, status_code=503)
+        items = resp.json().get("submissions", [])
+    except (httpx.HTTPError, OSError, ValueError):
+        return JSONResponse({"error": "research_unavailable"}, status_code=503)
+
+    visible = []
+    with db() as conn:
+        for item in items:
+            sid = item.get("scan_id")
+            if sid:
+                scan_row = owned_scan(conn, who_str, str(sid))
+                if scan_row is None or _check_github_read_access(who_str, scan_row) is not None:
+                    continue
+            visible.append(item)
+    return {"submissions": visible}
+
+
+@app.post("/research/submissions/{submission_id}/withdraw")
+@app.delete("/research/submissions/{submission_id}")
+def withdraw_research_submission(submission_id: str):
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    try:
+        parsed = UUID(submission_id)
+    except ValueError:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+    who_str = account()
+    actor = _research_actor(who_str)
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM mcp.research_outbox WHERE account_id=%s AND idempotency_key=%s",
+            (UUID(who_str), f"submission-{parsed}"),
+        )
+        enqueue_outbox_event(
+            conn,
+            event_kind="withdraw_submission",
+            payload={"research_actor_id": actor, "submission_id": str(parsed)},
+            account_id=who_str,
+            idempotency_key=f"withdraw-{parsed}",
+            metrics=_state.research_metrics,
+        )
+    flush_res = flush_outbox_batch(
+        _state.db_factory,
+        http_client=_state.http_client,
+        ingest_url=_state.research_ingest_url,
+        ingest_token=_state.get_research_token(),
+        metrics=_state.research_metrics,
+    )
+    return {
+        "withdrawn": True,
+        "submission_id": str(parsed),
+        "delivery": "delivered" if flush_res["delivered"] > 0 else "queued",
+    }
+
+
+@app.delete("/research/data")
+def delete_all_research_data():
+    if not _state.research_enabled:
+        return JSONResponse({"error": "not_available"}, status_code=404)
+    who_str = account()
+    who = UUID(who_str)
+    actor = _research_actor(who_str)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO mcp.consents(account_id,notice_version,kind,given) VALUES (%s,%s,'research',false)",
+            (who, RESEARCH_CONSENT_VERSION),
+        )
+        conn.execute("DELETE FROM mcp.research_drafts WHERE account_id=%s", (who,))
+        conn.execute("DELETE FROM mcp.research_outbox WHERE account_id=%s AND event_kind <> 'delete_actor_data'", (who,))
+        enqueue_outbox_event(
+            conn,
+            event_kind="delete_actor_data",
+            payload={"research_actor_id": actor},
+            account_id=who_str,
+            idempotency_key=f"delete-actor-{actor}-{secrets.token_hex(8)}",
+            metrics=_state.research_metrics,
+        )
+    flush_res = flush_outbox_batch(
+        _state.db_factory,
+        http_client=_state.http_client,
+        ingest_url=_state.research_ingest_url,
+        ingest_token=_state.get_research_token(),
+        metrics=_state.research_metrics,
+    )
+    return {"deleted": True, "delivery": "delivered" if flush_res["delivered"] > 0 else "queued"}
 
 
 # --- Account Billing & Entitlement APIs ---
@@ -1859,7 +2631,7 @@ async def webhook_stripe(request: Request):
 app.mount(
     "/",
     server.streamable_http_app(
-        streamable_http_path="/mcp",
+        streamable_http_path=MCP_HTTP_PATH,
         stateless_http=True,
         json_response=True,
         host="127.0.0.1",

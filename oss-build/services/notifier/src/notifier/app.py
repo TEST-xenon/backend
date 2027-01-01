@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from encrypp_common import config, logs
 
-MAX_MESSAGE_CHARS = 1800          # Discord's limit is 2000
+MAX_MESSAGE_CHARS = 1900          # Discord's limit is 2000; 1900 leaves room for safety
 SEND_TIMEOUT_SECONDS = 8.0
 log = logging.getLogger("notifier")
 
@@ -49,13 +49,30 @@ def create_app(client: httpx.Client | None = None) -> FastAPI:
         try:
             reply = http.post(hook, json=body)
         except httpx.HTTPError:
-            log.warning("discord unreachable")
+            log.warning("discord unreachable for %s", note.channel)
             return {"status": "failed"}
-        return {"status": "sent" if reply.status_code < 300 else "failed"}
+        if reply.status_code < 300:
+            message_id = None
+            if reply.status_code == 200:
+                try:
+                    value = reply.json().get("id")
+                    if isinstance(value, str) and value.isdigit():
+                        message_id = value
+                except (ValueError, AttributeError):
+                    pass
+            if message_id:
+                log.info("discord delivered to %s: HTTP %d, message_id %s", note.channel, reply.status_code, message_id)
+            else:
+                log.info("discord delivered to %s: HTTP %d", note.channel, reply.status_code)
+            return {"status": "sent"}
+        log.warning("discord rejected %s: HTTP %d", note.channel, reply.status_code)
+        return {"status": "failed"}
 
     return app
 
 
 def main() -> FastAPI:          # uvicorn --factory notifier.app:main
     logs.setup("notifier")
+    # Never log full Discord webhook URLs/tokens via httpx INFO logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     return create_app()

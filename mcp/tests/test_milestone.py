@@ -56,19 +56,22 @@ def test_compose_isolation_and_container_restrictions():
         pytest.skip("Docker Compose config needs local throwaway secret files")
     config = json.loads(proc.stdout)
     services = config["services"]
-    for name in ("api", "fetcher", "analyzer", "db"):
+    for name in ("api", "fetcher", "analyzer", "db", "research-ingest", "research-db"):
         service = services[name]
         assert service.get("healthcheck")
         assert not service.get("privileged", False)
-        assert "ALL" in service.get("cap_drop", []) or name == "db"
-        assert service.get("read_only") or name == "db"
+        assert "ALL" in service.get("cap_drop", []) or name in ("db", "research-db")
+        assert service.get("read_only") or name in ("db", "research-db")
         assert any("no-new-privileges" in setting for setting in service.get("security_opt", []))
         assert service.get("pids_limit", 0) <= 100
         assert not any("docker.sock" in str(v) for v in service.get("volumes", []))
     assert set(services["analyzer"]["networks"]) == {"scannet"}
     assert set(services["fetcher"]["networks"]) == {"fetchnet"}
     assert set(services["db"]["networks"]) == {"data"}
+    assert set(services["research-db"]["networks"]) == {"research_data"}
+    assert set(services["research-ingest"]["networks"]) == {"researchnet", "research_data"}
+    assert "research_data" not in services["api"]["networks"]
     assert not services["api"].get("ports")
     assert services["local-proxy"]["ports"][0]["host_ip"] == "127.0.0.1"
-    for name in ("edge", "data", "fetchnet", "scannet"):
+    for name in ("edge", "data", "fetchnet", "scannet", "researchnet", "research_data"):
         assert config["networks"][name]["internal"] is True

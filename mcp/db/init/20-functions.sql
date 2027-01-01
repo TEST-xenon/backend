@@ -17,6 +17,8 @@ CREATE FUNCTION mcp.purge_expired() RETURNS void LANGUAGE sql SECURITY DEFINER S
     DELETE FROM mcp.usage_reservations WHERE status IN ('released', 'expired') AND updated_at < now() - interval '90 days';
     DELETE FROM mcp.github_oauth_states WHERE expires_at < now() - interval '1 hour';
     DELETE FROM mcp.webhook_events WHERE processed_at < now() - interval '30 days';
+    DELETE FROM mcp.research_drafts WHERE expires_at < now() OR status IN ('canceled', 'expired');
+    DELETE FROM mcp.research_outbox WHERE expires_at < now() OR (status = 'delivered' AND delivered_at < now() - interval '1 hour');
 $$;
 
 CREATE FUNCTION mcp.upsert_entitlement(

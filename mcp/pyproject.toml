@@ -1,0 +1,40 @@
+[project]
+name = "encrypp-mcp"
+version = "0.1.0"
+description = "Hosted Encrypp MCP services (api, fetcher, analyzer, research-ingest)."
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+api = [
+  "mcp==2.4.1",
+  "fastapi==0.169.1",
+  "uvicorn==0.58.0",
+  "psycopg[binary]==3.3.11",
+  "httpx==0.29.0",
+  "PyJWT==2.15.1",
+  "cryptography==51.0.1",
+  "pydantic==2.12.5",
+]
+fetcher = [
+  "fastapi==0.169.1",
+  "uvicorn==0.58.0",
+]
+analyzer = [
+  "fastapi==0.169.1",
+  "uvicorn==0.58.0",
+]
+research-ingest = [
+  "fastapi==0.169.1",
+  "uvicorn==0.58.0",
+  "psycopg[binary]==3.3.11",
+  "pydantic==2.12.5",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+]
+
+[tool.uv]
+package = false

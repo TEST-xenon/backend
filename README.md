@@ -16,6 +16,9 @@ release signing service.
 stack. The other release services remain separate containers because their
 credentials and network permissions differ.
 
-The root `.venv/` is an existing local Python development environment used for
-running tests (`pytest`) and local helper scripts; it is not part of any
-container deployment.
+Each Python stack manages its own isolated dependencies and lockfile with `uv`
+(`mcp/pyproject.toml` + `mcp/uv.lock` → `mcp/.venv/`, and
+`oss-build/pyproject.toml` + `oss-build/uv.lock` → `oss-build/.venv/`).
+Multi-stage Dockerfiles build from those lockfiles, and Oracle VM sizing,
+Docker `local` log limits, weekly image/cache pruning, and `feature` → `main`
+restricted CD live under [`ops/oracle/`](ops/oracle/README.md).

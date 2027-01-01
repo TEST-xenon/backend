@@ -9,13 +9,13 @@ x-service: &service
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   tmpfs: ["/tmp"]
-  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+  logging: {driver: local, options: {max-size: "10m", max-file: "3"}}
 
 services:
   postgres:
     <<: *service
     read_only: false                      # the database writes its own files
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     cap_drop: []
     environment:
       POSTGRES_DB: encrypp

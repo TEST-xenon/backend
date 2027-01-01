@@ -26,6 +26,13 @@ from .builder_client import BuilderBusy, BuilderClient
 from .clients import PublisherClient, SignerClient
 from .checkout import CheckoutError, checkout_tag
 from .github import GitHub
+from .messages import (
+    format_checks_passed,
+    format_export_succeeded,
+    format_failure,
+    format_release_live,
+    format_release_started,
+)
 from .store import BuildStore
 from .version import fetch_live, parse_tag
 
@@ -43,6 +50,11 @@ TAIL_ALERT_CHARS = 900
 
 class Rejected(Exception):
     """A policy answer: this request must not be built. Final."""
+
+    def __init__(self, message: str, *, steps: list[dict] | None = None, tail: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.steps = steps or []
+        self.tail = tail or []
 
 
 class Worker:
@@ -70,7 +82,13 @@ class Worker:
             self._retry_at = self._clock() + DAILY_RETRY_SECONDS
             if not self._alerted:
                 self._alerted = True
-                self.notify.send("alerts", "Daily release check could not finish (GitHub or the live site was unreachable or refused the token). It will retry every hour.")
+                self.notify.send(
+                    "alerts",
+                    format_failure(
+                        "Daily release check could not finish",
+                        "GitHub or the live site was unreachable or refused the token. It will retry every hour.",
+                    ),
+                )
             return
         self._alerted = False
         again = self.store.requeue_failed(MAX_ATTEMPTS)
@@ -101,9 +119,14 @@ class Worker:
 
     def process(self, req: dict) -> None:
         rid, tag = req["id"], req["tag"]
-        self.notify.send("releases", f"Release {tag}: started.")
+        run_started = time.monotonic()
+        self.notify.send(
+            "releases",
+            format_release_started(tag, self.public_url, sha=req.get("sha") or "", source=req.get("source") or ""),
+        )
         started = datetime.now(timezone.utc)
         step = "verify"
+        steps_so_far: list[dict] = []
         try:
             commit, note = self._verify(req)
             self.store.record_step(rid, "verify", "ok", note, started)
@@ -114,62 +137,128 @@ class Worker:
                 raise Rejected("the tag has no message (the first line is the release note)")
             step, started = "build and checks", datetime.now(timezone.utc)
             answer = self.builder.dry_run(path.name, tag[1:], note[:SUMMARY_MAX_CHARS])
-            for s_ in answer.get("steps", []):
+            dry_steps = answer.get("steps", [])
+            steps_so_far.extend(dry_steps)
+            for s_ in dry_steps:
                 self.store.record_step(rid, s_["name"], "ok" if s_["result"] != "failed" else "failed", s_["took"], started)
             if answer["kind"] == "error":
                 raise CheckoutError(answer.get("reason", "builder error"))
             if answer["kind"] == "failed":
-                tail = " | ".join(answer.get("tail", [])[-TAIL_IN_ALERT:])[:TAIL_ALERT_CHARS]
-                raise Rejected(f"{answer.get('reason', 'the build failed')}. Last lines: {tail}")
+                tail = answer.get("tail", [])[-TAIL_IN_ALERT:]
+                tail_str = " | ".join(tail)[:TAIL_ALERT_CHARS]
+                raise Rejected(f"{answer.get('reason', 'the build failed')}. Last lines: {tail_str}", steps=dry_steps, tail=tail)
             step, started = "sign and deploy", datetime.now(timezone.utc)
-            self.notify.send("releases", f"Release {tag}: checks and build passed at {commit[:12]}; signing and deploying.")
+            self.notify.send("releases", format_checks_passed(tag, commit, dry_steps))
             grant = self.signer.open_grant(tag[1:])
             try:
                 shipped = self.publisher.release(path.name, tag[1:], note[:SUMMARY_MAX_CHARS], grant)
             finally:
                 self.signer.revoke(grant)
-            for s_ in shipped.get("steps", []):
+            ship_steps = shipped.get("steps", [])
+            for s_ in ship_steps:
                 self.store.record_step(rid, s_["name"], "ok" if s_["result"] != "failed" else "failed", s_["took"], started)
             if shipped["kind"] != "passed":
                 back = " The last deployment was put back." if shipped.get("rolled_back") else ""
                 unknown = " The live state is unknown: check the site." if shipped["kind"] == "error" else ""
+                live_state = (
+                    "The new files were deployed, the checks failed, and the previous deployment was put back."
+                    if shipped.get("rolled_back")
+                    else (
+                        "The new files WERE deployed and could not be put back automatically. Run `publish rollback` on the server."
+                        if shipped["kind"] == "error"
+                        else "Unchanged, nothing was deployed."
+                    )
+                )
                 reason = shipped.get("reason", "the release failed")
                 self.store.record_step(rid, step, "failed", reason, started)
                 self.store.finish(rid, "failed", reason)
-                tail = " | ".join(shipped.get("tail", [])[-TAIL_IN_ALERT:])[:TAIL_ALERT_CHARS]
-                self.notify.send("alerts", f"Release {tag} failed at sign and deploy: {reason}.{back}{unknown} Last lines: {tail}")
+                tail = shipped.get("tail", [])[-TAIL_IN_ALERT:]
+                self.notify.send(
+                    "alerts",
+                    format_failure(
+                        f"Release {tag} failed at sign and deploy",
+                        f"{reason}.{back}{unknown}",
+                        live_state=live_state,
+                        steps=ship_steps or dry_steps,
+                        tail=tail,
+                        elapsed_seconds=time.monotonic() - run_started,
+                    ),
+                )
                 return
         except Rejected as why:
             self.store.record_step(rid, step, "failed", str(why), started)
             self.store.finish(rid, "rejected", str(why))
-            self.notify.send("alerts", f"Release {tag} rejected: {why}")
+            self.notify.send(
+                "alerts",
+                format_failure(
+                    f"Release {tag} rejected at {step}",
+                    str(why),
+                    live_state="Unchanged, nothing was deployed.",
+                    steps=getattr(why, "steps", steps_so_far),
+                    tail=getattr(why, "tail", ()),
+                    elapsed_seconds=time.monotonic() - run_started,
+                ),
+            )
             return
         except (CheckoutError, BuilderBusy, httpx.HTTPError, ValueError, KeyError) as exc:
             reason = f"{step} failed ({type(exc).__name__})"
             self.store.record_step(rid, step, "failed", reason, started)
             self.store.finish(rid, "failed", reason)
-            self.notify.send("alerts", f"Release {tag} failed at {step}. It will be retried by the next daily check.")
+            self.notify.send(
+                "alerts",
+                format_failure(
+                    f"Release {tag} failed at {step}",
+                    f"{reason}. It will be retried by the next daily check.",
+                    live_state="Unchanged, nothing was deployed.",
+                    steps=steps_so_far,
+                    elapsed_seconds=time.monotonic() - run_started,
+                ),
+            )
             return
         self.store.mark_deployed(rid, path.name, note)
-        names = ", ".join(f"{x['name'].split(' (')[0]} {x['took']}" for x in shipped.get("steps", []))
-        self.notify.send("releases", f"Release {tag} is live at {self.public_url}. Steps: {names}.")
+        self.notify.send(
+            "releases",
+            format_release_live(
+                tag,
+                note,
+                commit,
+                self.public_url,
+                ship_steps,
+                elapsed_seconds=time.monotonic() - run_started,
+            ),
+        )
         self.export(rid, tag, path.name)
 
     # ---- stage 7: the public repository, last -------------------------------------------------------------------
     def export(self, rid: int, tag: str, checkout: str) -> None:
+        exp_started = time.monotonic()
         try:
             done = self.publisher.export(checkout, tag[1:])
         except (BuilderBusy, httpx.HTTPError, ValueError, KeyError) as exc:
             done = {"kind": "error", "reason": f"export failed ({type(exc).__name__})", "steps": [], "tail": []}
         started = datetime.now(timezone.utc)
+        exp_steps = done.get("steps", [])
         if done["kind"] == "passed":
             self.store.record_step(rid, "export", "ok", "public repository updated", started)
             self.store.finish(rid, "published", "live and exported")
-            self.notify.send("releases", f"Release {tag}: the public repository has the source and the tag.")
+            self.notify.send(
+                "releases",
+                format_export_succeeded(tag, exp_steps, elapsed_seconds=time.monotonic() - exp_started),
+            )
             return
         reason = done.get("reason", "the export failed")
         self.store.record_step(rid, "export", "failed", reason, started)
-        self.notify.send("alerts", f"Release {tag} is live, but the public export failed: {reason}. It will be retried by the next daily check.")
+        self.notify.send(
+            "alerts",
+            format_failure(
+                f"Release {tag}: public export failed",
+                f"Release {tag} is live, but the public export failed: {reason}. It will be retried by the next daily check.",
+                live_state=f"Live at {self.public_url}; public repository export pending.",
+                steps=exp_steps,
+                tail=done.get("tail", [])[-TAIL_IN_ALERT:],
+                elapsed_seconds=time.monotonic() - exp_started,
+            ),
+        )
 
     def prune_checkouts(self) -> None:
         """Old checkouts are only needed while a live release waits for its export."""
@@ -194,7 +283,13 @@ class Worker:
 
     def run_forever(self) -> None:           # pragma: no cover - the loop itself
         for tag in self.store.fail_interrupted():
-            self.notify.send("alerts", f"Release {tag} was interrupted by a restart. Check the live site before it is retried.")
+            self.notify.send(
+                "alerts",
+                format_failure(
+                    f"Release {tag} interrupted by a restart",
+                    "The worker restarted mid-release. Check the live site before it is retried.",
+                ),
+            )
         while True:
             try:
                 if not self.run_once():

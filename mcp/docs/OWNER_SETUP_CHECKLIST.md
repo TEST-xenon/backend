@@ -14,8 +14,9 @@ not establish production readiness.
 ## 2. Database Secrets & Migrations
 - [ ] Generate strong random passwords into private host secret files (defaults in `compose.production.yml`: `/etc/encrypp/secrets/db_postgres_password`, `/etc/encrypp/secrets/db_api_password`, `/etc/encrypp/secrets/db_admin_password`, or override via `DB_*_HOST_FILE` env vars, `chmod 600`).
 - [ ] Fresh DB: `db/init/*` runs automatically on first boot.
-- [ ] Existing DB: apply `db/migrations/001_hybrid_mcp.sql`, `002_billing_github_privacy.sql`, then `003_desktop_bridge.sql` in order.
-- [ ] Schedule `scripts/backup_db.sh` daily (7-day retention) and test `scripts/restore_db.sh` on a disposable container.
+- [ ] Existing DB: apply `db/migrations/001_hybrid_mcp.sql`, `002_billing_github_privacy.sql`, `003_desktop_bridge.sql`, then `004_research_layer.sql` in order.
+- [ ] Private research DB (`research-db`): initialized from `db/research_init/`; generate secret files `research_db_postgres_password`, `research_db_ingest_password`, `research_ingest_token`, and `research_pseudonym_salt` only if enabling `RESEARCH_ENABLED=true`.
+- [ ] Schedule `scripts/backup_db.sh` daily (and `scripts/backup_research_db.sh` if `RESEARCH_ENABLED=true`, 7-day retention) and test `scripts/restore_db.sh` on a disposable container.
 
 ## 3. Supabase OAuth 2.1, Google and GitHub Sign-In
 - [ ] Use a Supabase **project** in the linked organization; record its project URL and `sb_publishable_` key. An organization URL is not the project URL.
@@ -26,10 +27,14 @@ not establish production readiness.
 - [ ] Add `https://encrypp.com/auth/callback` to Supabase Authentication redirect URLs. Host the consent UI at the same origin as `MCP_RESOURCE_URL`.
 - [ ] Verify a first valid Supabase OAuth login creates one active Encrypp account and identity; repeat login resolves to the same account. No paid entitlement or GitHub repository grant is created.
 - [ ] Enable dynamic client registration only when the consent UI is live and pilot access is ready; review registered clients and grants. Verify real client behavior.
-- [ ] Verify RFC 9728 metadata at `https://encrypp.com/.well-known/oauth-protected-resource/mcp` and Supabase authorization-server discovery.
+- [ ] Verify RFC 9728 metadata at `https://encrypp.com/.well-known/oauth-protected-resource/api/mcp` and Supabase authorization-server discovery, and confirm `https://encrypp.com/mcp` serves the Connect MCP info page.
 - [ ] Follow `docs/SUPABASE_OAUTH_SETUP.md` for the exact values and optional existing-account migration binding.
 
 ## 4. GitHub App (Minimum Read-Only)
+- [ ] Public-repository scans can be tested without a GitHub App. Keep
+  `GITHUB_FETCH_ENABLED=false` until the fetcher egress controls above are
+  verified; then confirm anonymous public access at submission, job start,
+  and result read. Private repositories still require the steps below.
 - [ ] Register a GitHub App with **repository permissions**: `Contents: Read-only`, `Metadata: Read-only` (no write/admin).
 - [ ] Set Callback URL to `https://<host>/github/callback`.
 - [ ] Subscribe to webhook events: `installation`, `installation_repositories`, `repository`, `github_app_authorization`.
