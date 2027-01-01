@@ -28,7 +28,7 @@ concurrency:
 jobs:
   detect-changes:
     runs-on: ubuntu-latest
-    if: vars.ORACLE_DEPLOY_ENABLED == 'true'
+    if: vars.ORACLE_DEPLOY_ENABLED == 'true' && github.repository == 'encrypp/Backend'
     outputs:
       mcp: ${{ steps.filter.outputs.mcp }}
       oss_build: ${{ steps.filter.outputs.oss_build }}
@@ -49,7 +49,7 @@ jobs:
 
   deploy-mcp:
     needs: detect-changes
-    if: needs.detect-changes.outputs.mcp == 'true' && vars.ORACLE_DEPLOY_ENABLED == 'true'
+    if: needs.detect-changes.outputs.mcp == 'true' && vars.ORACLE_DEPLOY_ENABLED == 'true' && github.repository == 'encrypp/Backend'
     runs-on: ubuntu-latest
     steps:
       - name: Deploy hosted MCP stack on Oracle MCP VM via command-restricted SSH
@@ -69,7 +69,7 @@ jobs:
 
   deploy-oss-build:
     needs: detect-changes
-    if: needs.detect-changes.outputs.oss_build == 'true' && vars.ORACLE_DEPLOY_ENABLED == 'true'
+    if: needs.detect-changes.outputs.oss_build == 'true' && vars.ORACLE_DEPLOY_ENABLED == 'true' && github.repository == 'encrypp/Backend'
     runs-on: ubuntu-latest
     steps:
       - name: Deploy oss-build stack on Oracle Release VM via command-restricted SSH

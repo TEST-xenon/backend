@@ -37,6 +37,15 @@ def test_compose_test_fails_closed_without_production_fallbacks():
                      "PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:?", "PUBLISH_PROJECT: ${PUBLISH_PROJECT:?",
                      "PUBLIC_REPO_URL: ${PUBLIC_REPO_URL:?"):
         assert required in text, f"compose.test.yml must fail closed on {required}"
+    assert "./rehearsal/test-secrets/discord_releases_webhook" in text
+    assert "./rehearsal/test-secrets/discord_alerts_webhook" in text
+
+
+def test_prepare_sh_prefers_real_test_discord_webhooks():
+    text = (OSS_BUILD_ROOT / "rehearsal" / "prepare.sh").read_text(encoding="utf-8")
+    assert "$HERE/test-secrets/discord_releases_webhook" in text
+    assert "$HERE/test-secrets/discord_alerts_webhook" in text
+    assert 'REHEARSAL_ALLOW_FAKE_DISCORD:-0' in text
 
 
 def _wire_fake_discord(tmp_path, monkeypatch):

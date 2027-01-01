@@ -29,13 +29,23 @@ printf '%s\n' "$SEED" > "$HERE/secrets/signing_primary"
 printf 'rehearsal-dummy-token\n' > "$HERE/secrets/github_token"; : > "$HERE/secrets/cloudflare_api_token"; : > "$HERE/secrets/public_repo_key"
 if [ -n "${REHEARSAL_DISCORD_RELEASES_FILE:-}" ] && [ -s "${REHEARSAL_DISCORD_RELEASES_FILE}" ]; then
   cp "${REHEARSAL_DISCORD_RELEASES_FILE}" "$HERE/secrets/discord_releases_webhook"
-else
+elif [ -s "$HERE/test-secrets/discord_releases_webhook" ]; then
+  cp "$HERE/test-secrets/discord_releases_webhook" "$HERE/secrets/discord_releases_webhook"
+elif [ "${REHEARSAL_ALLOW_FAKE_DISCORD:-0}" = "1" ]; then
   printf 'http://fakediscord:8080/releases\n' > "$HERE/secrets/discord_releases_webhook"
+else
+  echo "missing test Discord releases webhook: populate $HERE/test-secrets/discord_releases_webhook or set REHEARSAL_DISCORD_RELEASES_FILE" >&2
+  exit 1
 fi
 if [ -n "${REHEARSAL_DISCORD_ALERTS_FILE:-}" ] && [ -s "${REHEARSAL_DISCORD_ALERTS_FILE}" ]; then
   cp "${REHEARSAL_DISCORD_ALERTS_FILE}" "$HERE/secrets/discord_alerts_webhook"
-else
+elif [ -s "$HERE/test-secrets/discord_alerts_webhook" ]; then
+  cp "$HERE/test-secrets/discord_alerts_webhook" "$HERE/secrets/discord_alerts_webhook"
+elif [ "${REHEARSAL_ALLOW_FAKE_DISCORD:-0}" = "1" ]; then
   printf 'http://fakediscord:8080/alerts\n' > "$HERE/secrets/discord_alerts_webhook"
+else
+  echo "missing test Discord alerts webhook: populate $HERE/test-secrets/discord_alerts_webhook or set REHEARSAL_DISCORD_ALERTS_FILE" >&2
+  exit 1
 fi
 PUB=$(python -c "
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K
