@@ -7,5 +7,6 @@ state/
 *.egg-info/
 .pytest_cache/
 rehearsal/secrets/
+rehearsal/test-secrets/
 rehearsal/.env.rehearsal
 # MCP lives in its own repository at mcp/.

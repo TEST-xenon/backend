@@ -27,3 +27,7 @@ services:
       GITHUB_REPO: ${GITHUB_REPO:?set GITHUB_REPO in .env.test (e.g. TEST-xenon/encrypp-scanner-private)}
       LIVE_VERSION_URL: ${LIVE_VERSION_URL:?set LIVE_VERSION_URL in .env.test (e.g. https://encrypp-test.pages.dev/VERSION)}
       PUBLISH_BASE_URL: ${PUBLISH_BASE_URL:?set PUBLISH_BASE_URL in .env.test (e.g. https://encrypp-test.pages.dev)}
+
+secrets:
+  discord_releases_webhook: {file: ./rehearsal/test-secrets/discord_releases_webhook}
+  discord_alerts_webhook: {file: ./rehearsal/test-secrets/discord_alerts_webhook}

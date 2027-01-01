@@ -11,6 +11,7 @@ _eval_artifacts/
 *.key
 secrets/
 rehearsal/secrets/
+rehearsal/test-secrets/
 mcp/samples/
 mcp-development/samples/
 mcp/services/analyzer/bin/
