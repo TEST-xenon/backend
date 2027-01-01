@@ -123,7 +123,7 @@ jobs:
           docker buildx build --load -f mcp/services/fetcher/Dockerfile -t encrypp-mcp-fetcher-ci mcp
           docker buildx build --load -f mcp/services/fetcher/Dockerfile.hosted -t encrypp-mcp-fetcher-hosted-ci mcp
           docker buildx build --load -f mcp/services/research_ingest/Dockerfile -t encrypp-mcp-research-ingest-ci mcp
-          docker run --rm encrypp-mcp-api-ci python -c "import mcp_api.app, mcp_errors; print('api-ok')"
+          docker run --rm encrypp-mcp-api-ci python -c "import mcp_api.app, mcp_api.worker, mcp_errors; print('api-ok')"
           docker run --rm encrypp-mcp-fetcher-ci python -c "import mcp_fetcher.app, mcp_errors; print('fetcher-ok')"
           docker run --rm encrypp-mcp-fetcher-hosted-ci python -c "import mcp_fetcher.app, mcp_errors; print('fetcher-hosted-ok')"
           docker run --rm encrypp-mcp-research-ingest-ci python -c "import mcp_research_ingest.app; print('research-ingest-ok')"

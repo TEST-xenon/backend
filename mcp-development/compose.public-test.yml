@@ -5,6 +5,9 @@ services:
   api:
     environment:
       GITHUB_FETCH_ENABLED: "true"
+  worker:
+    environment:
+      GITHUB_FETCH_ENABLED: "true"
   fetcher:
     build: {context: ../mcp, dockerfile: services/fetcher/Dockerfile.hosted}
     environment:

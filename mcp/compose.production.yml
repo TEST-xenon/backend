@@ -8,6 +8,13 @@
 # GITHUB_FETCH_ENABLED stays "false" by default until host-level outbound egress
 # firewall rules restricting `fetcher` to verified GitHub IP ranges (and blocking
 # RFC1918, loopback, link-local, and cloud metadata 169.254.169.254) are proven.
+#
+# ISOLATION NOTE:
+#   `api` handles HTTP/auth/DB queue only (no `/work` checkout mount, no Docker socket).
+#   `worker` claims queued scans and orchestrates `fetcher` (egress) -> `analyzer` (offline).
+#   Because `fetcher` and `analyzer` share a bounded tmpfs `checkout` volume and
+#   `analyzer` runs bounded per-job subprocesses inside one long-running container,
+#   this provides process/stage separation rather than per-job VM/container isolation.
 
 name: encrypp-mcp-prod
 
@@ -57,12 +64,17 @@ services:
       FETCHER_URL: http://fetcher:8080
       ANALYZER_URL: http://analyzer:8080
       WORK_ROOT: /work
+      MCP_EMBEDDED_WORKER: "false"
+      MCP_HTTP_PATH: ${MCP_HTTP_PATH:-/mcp}
       MCP_ALLOWED_HOST: ${MCP_ALLOWED_HOST:?set MCP_ALLOWED_HOST}
+      MCP_COMPAT_HOSTS: ${MCP_COMPAT_HOSTS:-}
       MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:?set MCP_RESOURCE_URL}
+      MCP_COMPAT_RESOURCE_URL: ${MCP_COMPAT_RESOURCE_URL:-}
       MCP_AUTH_MODE: supabase
       SUPABASE_PROJECT_URL: ${SUPABASE_PROJECT_URL:?set SUPABASE_PROJECT_URL}
       SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:?set SUPABASE_PUBLISHABLE_KEY}
-      SUPABASE_AUDIENCE: authenticated
+      SUPABASE_AUDIENCE: ${SUPABASE_AUDIENCE:-authenticated}
+      SUPABASE_TRANSITION_AUDIENCES: ${SUPABASE_TRANSITION_AUDIENCES:-}
       MCP_DESKTOP_CLIENT_IDS: ${MCP_DESKTOP_CLIENT_IDS:-}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
@@ -82,9 +94,13 @@ services:
       RESEARCH_INGEST_TOKEN_FILE: /run/secrets/research_ingest_token
       RESEARCH_PSEUDONYM_SALT_FILE: /run/secrets/research_pseudonym_salt
       METRICS_TOKEN_FILE: /run/secrets/metrics_token
+      # Configuration bounds (not benchmarked capacity claims; distinct from connected user count):
+      DB_POOL_MAX: "24"
       WORKER_COUNT: "2"
       MAX_PER_ACCOUNT_ACTIVE: "1"
+      MAX_PER_ACCOUNT_PENDING: "2"
       MAX_TOTAL_PENDING: "50"
+      MAX_PER_ACCOUNT_DAILY_SCANS: "25"
     secrets:
       - db_api_password
       - github_app_private_key
@@ -96,8 +112,6 @@ services:
       - research_ingest_token
       - research_pseudonym_salt
       - metrics_token
-    volumes:
-      - checkout:/work
     depends_on:
       db: {condition: service_healthy}
       fetcher: {condition: service_healthy}
@@ -111,6 +125,62 @@ services:
       timeout: 3s
       retries: 10
 
+  worker:
+    <<: *hardened
+    build: {context: ., dockerfile: services/api/Dockerfile}
+    command: ["python", "-m", "mcp_api.worker"]
+    environment:
+      ENCRYPP_ENV: production
+      DB_HOST: db
+      DB_NAME: mcp
+      DB_USER: api_app
+      FETCHER_URL: http://fetcher:8080
+      ANALYZER_URL: http://analyzer:8080
+      WORK_ROOT: /work
+      MCP_EMBEDDED_WORKER: "false"
+      MCP_ALLOWED_HOST: ${MCP_ALLOWED_HOST:?set MCP_ALLOWED_HOST}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:?set MCP_RESOURCE_URL}
+      MCP_AUTH_MODE: supabase
+      SUPABASE_PROJECT_URL: ${SUPABASE_PROJECT_URL:?set SUPABASE_PROJECT_URL}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:?set SUPABASE_PUBLISHABLE_KEY}
+      SUPABASE_AUDIENCE: ${SUPABASE_AUDIENCE:-authenticated}
+      SUPABASE_TRANSITION_AUDIENCES: ${SUPABASE_TRANSITION_AUDIENCES:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
+      GITHUB_APP_CALLBACK_URL: ${GITHUB_APP_CALLBACK_URL:-}
+      GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+      GITHUB_APP_CLIENT_SECRET_FILE: /run/secrets/github_app_client_secret
+      GITHUB_APP_WEBHOOK_SECRET_FILE: /run/secrets/github_app_webhook_secret
+      GITHUB_TOKEN_ENCRYPTION_KEY_FILE: /run/secrets/github_token_encryption_key
+      GITHUB_FETCH_ENABLED: ${GITHUB_FETCH_ENABLED:-false}
+      GITHUB_EGRESS_FIREWALL_VERIFIED: ${GITHUB_EGRESS_FIREWALL_VERIFIED:-false}
+      GAP_FINDER_ENABLED: ${GAP_FINDER_ENABLED:-false}
+      RESEARCH_ENABLED: ${RESEARCH_ENABLED:-false}
+      RESEARCH_INGEST_URL: http://research-ingest:8080
+      RESEARCH_INGEST_TOKEN_FILE: /run/secrets/research_ingest_token
+      RESEARCH_PSEUDONYM_SALT_FILE: /run/secrets/research_pseudonym_salt
+      DB_POOL_MAX: "8"
+      WORKER_COUNT: "2"
+      MAX_PER_ACCOUNT_ACTIVE: "1"
+      MAX_PER_ACCOUNT_PENDING: "2"
+      MAX_TOTAL_PENDING: "50"
+      MAX_PER_ACCOUNT_DAILY_SCANS: "25"
+    secrets:
+      - db_api_password
+      - github_app_private_key
+      - github_app_client_secret
+      - github_app_webhook_secret
+      - github_token_encryption_key
+      - research_ingest_token
+      - research_pseudonym_salt
+    depends_on:
+      db: {condition: service_healthy}
+      fetcher: {condition: service_healthy}
+      analyzer: {condition: service_healthy}
+    networks: [data, fetchnet, scannet, researchnet]
+    cpus: 1.0
+    mem_limit: 512m
+
   fetcher:
     <<: *hardened
     build: {context: ., dockerfile: services/fetcher/Dockerfile.hosted}
@@ -123,7 +193,7 @@ services:
     networks: [fetchnet, github_egress]
     cpus: 1.0
     mem_limit: 2g
-    pids_limit: 64
+    pids_limit: 96
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"]
       interval: 10s

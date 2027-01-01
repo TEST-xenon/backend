@@ -69,6 +69,8 @@ CREATE TABLE mcp.desktop_devices (
     pair_expires_at timestamptz,
     token_hash text UNIQUE,
     token_expires_at timestamptz,
+    accept_github boolean NOT NULL DEFAULT false,
+    label text NOT NULL DEFAULT '' CHECK (length(label) <= 64),
     last_seen_at timestamptz,
     revoked_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -83,9 +85,14 @@ CREATE TABLE mcp.desktop_folders (
 CREATE TABLE mcp.desktop_jobs (
     scan_id uuid PRIMARY KEY REFERENCES mcp.scans ON DELETE CASCADE,
     device_id uuid NOT NULL REFERENCES mcp.desktop_devices ON DELETE CASCADE,
-    folder_id text NOT NULL,
+    job_type text NOT NULL DEFAULT 'folder' CHECK (job_type IN ('folder', 'github')),
+    folder_id text,
     claimed_at timestamptz,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT desktop_jobs_type_target_check CHECK (
+        (job_type = 'folder' AND folder_id IS NOT NULL AND length(folder_id) BETWEEN 1 AND 64)
+        OR (job_type = 'github' AND folder_id IS NULL)
+    )
 );
 CREATE INDEX desktop_jobs_device ON mcp.desktop_jobs (device_id, created_at) WHERE claimed_at IS NULL;
 CREATE TABLE mcp.identities (

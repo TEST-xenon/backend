@@ -145,3 +145,12 @@ def test_resolve_auth_mode_fails_closed() -> None:
     for bad in ("auth0", "dual", "none"):
         with pytest.raises(ValueError):
             resolve_auth_mode({"MCP_AUTH_MODE": bad})
+
+
+def test_oauth_metadata_does_not_advertise_imaginary_tool_scopes() -> None:
+    from mcp_api.oauth_metadata import DEFAULT_SCOPES
+
+    assert DEFAULT_SCOPES == ("openid", "email", "profile")
+    cfg = ProtectedResourceConfig(resource=AUDIENCE, authorization_servers=(ISSUER,))
+    assert cfg.scopes_supported == ("openid", "email", "profile")
+

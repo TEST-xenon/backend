@@ -193,7 +193,45 @@ def test_supabase_resource_metadata_and_config():
     assert config.scopes_supported == ("openid", "email", "profile")
     assert validate_startup_config(env)["ok"] is True
     assert validate_startup_config({**env, "SUPABASE_PROJECT_URL": "http://localhost:54321"})["ok"] is False
-    assert validate_startup_config({**env, "SUPABASE_AUDIENCE": "https://encrypp.com/mcp"})["ok"] is False
+    # Pre-hook authenticated audience stays valid with an upgrade warning.
+    pre_hook = validate_startup_config(env)
+    assert pre_hook["ok"] is True
+    assert any("custom access-token" in w.lower() for w in pre_hook["warnings"])
+    # Custom Encrypp MCP audience is valid once Supabase hook is configured.
+    custom = validate_startup_config({**env, "SUPABASE_AUDIENCE": "https://mcp.encrypp.com/mcp"})
+    assert custom["ok"] is True
+    assert not custom["warnings"]
+    assert validate_startup_config({**env, "SUPABASE_AUDIENCE": "invalid aud"})["ok"] is False
+
+
+def test_custom_audience_rejects_website_or_other_app_tokens():
+    private, jwks = keys("ES256")
+    mcp_aud = "https://mcp.encrypp.com/mcp"
+    # Website token (aud="authenticated") and third-party token must be rejected when strict MCP audience is active.
+    with pytest.raises(InvalidTokenError):
+        verify_supabase_oauth_token(mint(private, "ES256", aud="authenticated"), jwks=jwks, issuer=ISSUER, audience=mcp_aud)
+    with pytest.raises(InvalidTokenError):
+        verify_supabase_oauth_token(mint(private, "ES256", aud="https://other-app.example"), jwks=jwks, issuer=ISSUER, audience=mcp_aud)
+    # Matching custom audience succeeds; transition list accepts both during hook rollout.
+    ok = verify_supabase_oauth_token(mint(private, "ES256", aud=mcp_aud), jwks=jwks, issuer=ISSUER, audience=mcp_aud)
+    assert ok.sub == SUBJECT
+    transition = verify_supabase_oauth_token(
+        mint(private, "ES256", aud="authenticated"),
+        jwks=jwks,
+        issuer=ISSUER,
+        audience=(mcp_aud, "authenticated"),
+    )
+    assert transition.client_id == "client-123"
+
+
+def test_rejects_expired_and_malformed_tokens():
+    private, jwks = keys("RS256")
+    expired = mint(private, "RS256", exp=int((datetime.now(timezone.utc) - timedelta(minutes=2)).timestamp()))
+    with pytest.raises(InvalidTokenError):
+        verify_supabase_oauth_token(expired, jwks=jwks, issuer=ISSUER)
+    for bad in ("", "not-a-jwt", "a.b", "a.b.c.d", "abc def.ghi.jkl"):
+        with pytest.raises(InvalidTokenError):
+            verify_supabase_oauth_token(bad, jwks=jwks, issuer=ISSUER)
 
 
 def test_hosted_request_authentication_uses_supabase_binder():

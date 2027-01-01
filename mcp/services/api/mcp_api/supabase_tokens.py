@@ -5,7 +5,7 @@ to scan is enforced by Encryp's account entitlements after token verification.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import re
@@ -30,15 +30,28 @@ class SupabaseTokenIdentity:
     client_id: str
 
 
+def _normalize_audiences(audience: str | Sequence[str]) -> tuple[str, ...]:
+    if isinstance(audience, str):
+        items = [part.strip() for part in audience.split(",") if part.strip()]
+    else:
+        items = [str(part).strip() for part in audience if isinstance(part, str) and part.strip()]
+    deduped: list[str] = []
+    for item in items:
+        if item not in deduped:
+            deduped.append(item)
+    return tuple(deduped)
+
+
 def verify_supabase_oauth_token(
-    token: str, *, jwks: Mapping[str, Any], issuer: str, audience: str = "authenticated"
+    token: str, *, jwks: Mapping[str, Any], issuer: str, audience: str | Sequence[str] = "authenticated"
 ) -> SupabaseTokenIdentity:
     """Accept only signed Supabase user OAuth tokens from the configured project."""
     if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_LENGTH or not _TOKEN_RE.fullmatch(token):
         raise InvalidTokenError("Token format is invalid")
     if len(token.split(".")) != 3 or not all(token.split(".")):
         raise InvalidTokenError("Token format is invalid")
-    if not issuer or not audience or not isinstance(jwks, Mapping) or not isinstance(jwks.get("keys"), list):
+    expected_audiences = _normalize_audiences(audience)
+    if not issuer or not expected_audiences or not isinstance(jwks, Mapping) or not isinstance(jwks.get("keys"), list):
         raise ValueError("Supabase verifier configuration is incomplete")
     try:
         header = jwt.get_unverified_header(token)
@@ -62,7 +75,7 @@ def verify_supabase_oauth_token(
         if not isinstance(key, key_type):
             raise ValueError("wrong key type")
         claims = jwt.decode(
-            token, key=key, algorithms=[alg], issuer=issuer, audience=audience,
+            token, key=key, algorithms=[alg], issuer=issuer, audience=list(expected_audiences),
             options={"require": ["exp", "iat", "iss", "aud", "sub"]},
         )
     except (JWTInvalidTokenError, ValueError, TypeError):

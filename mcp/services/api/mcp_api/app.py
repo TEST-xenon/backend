@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from urllib.parse import urlparse
+
 import httpx
 import psycopg
 from psycopg.rows import dict_row
@@ -28,6 +30,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from mcp_api.token_errors import InvalidTokenError
+from mcp_api.db_pool import PostgresConnectionPool
 from mcp_api.billing import (
     BillingError,
     StripeBillingService,
@@ -49,11 +52,15 @@ from mcp_api.github_service import (
 )
 from mcp_api.github_target import parse_github_target
 from mcp_api.hosted_wiring import (
+    DESKTOP_ONLY_TOOLS,
     PostgresGrantStore,
     PostgresIdentityStore,
+    build_compat_resource_config_from_env,
     build_resource_config_from_env,
     is_gap_finder_enabled,
     is_github_fetch_enabled,
+    parse_allowed_hosts,
+    parse_supabase_audiences,
     principal_context,
     sanitize_untrusted_text,
 )
@@ -68,6 +75,7 @@ from mcp_api.research import (
     build_lookup_event,
     build_scan_example_payload,
     canonical_payload_hash,
+    classify_scan_kind,
     derive_resource_origin,
     enqueue_outbox_event,
     flush_outbox_batch,
@@ -96,21 +104,42 @@ ANALYZER = os.environ.get("ANALYZER_URL", "http://analyzer:8080")
 WORK = Path(os.environ.get("WORK_ROOT", "/work"))
 STATIC_RESEARCH_DIR = Path(__file__).resolve().parent / "static"
 MCP_HTTP_PATH = os.environ.get("MCP_HTTP_PATH", "/api/mcp").strip() or "/api/mcp"
-ALLOWED_HOST = os.environ.get("MCP_ALLOWED_HOST", "127.0.0.1:8090")
+ALLOWED_HOSTS = parse_allowed_hosts(os.environ)
+ALLOWED_HOST = ALLOWED_HOSTS[0]
+MCP_EMBEDDED_WORKER = os.environ.get("MCP_EMBEDDED_WORKER", "true").strip().lower() == "true"
 WORKER_COUNT = max(1, min(8, int(os.environ.get("WORKER_COUNT", "1"))))
 WORKER_LEASE_SECONDS = max(10, min(600, int(os.environ.get("WORKER_LEASE_SECONDS", "60"))))
 WORKER_HEARTBEAT_SECONDS = max(1, min(30, WORKER_LEASE_SECONDS // 3))
 MAX_PER_ACCOUNT_ACTIVE = max(1, min(4, int(os.environ.get("MAX_PER_ACCOUNT_ACTIVE", "1"))))
 MAX_TOTAL_PENDING = max(1, min(200, int(os.environ.get("MAX_TOTAL_PENDING", "20"))))
 MAX_PER_ACCOUNT_PENDING = max(1, min(20, int(os.environ.get("MAX_PER_ACCOUNT_PENDING", "2"))))
-DEFAULT_DAILY_SAMPLE_LIMIT = 20
+MAX_PER_ACCOUNT_DAILY_SCANS = max(1, min(500, int(os.environ.get("MAX_PER_ACCOUNT_DAILY_SCANS", "25"))))
+DEFAULT_DAILY_SAMPLE_LIMIT = MAX_PER_ACCOUNT_DAILY_SCANS
+
+DB_POOL_MAX = max(4, min(128, int(os.environ.get("DB_POOL_MAX", "24"))))
+DB_POOL_ACQUIRE_TIMEOUT = max(1.0, min(30.0, float(os.environ.get("DB_POOL_ACQUIRE_TIMEOUT", "5.0"))))
+_MAX_RATE_TRACKED_KEYS = 4096
 
 account_context: ContextVar[str | None] = ContextVar("account", default=None)
+_rate_lock = threading.Lock()
 calls: dict[str, deque[float]] = defaultdict(deque)
 bad_keys: dict[str, deque[float]] = defaultdict(deque)
+_db_pool_lock = threading.Lock()
+_db_pool: PostgresConnectionPool | None = None
 
 
-def _default_db():
+def _is_production_env() -> bool:
+    return os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging")
+
+
+def _allow_sample_fixture_in_dev() -> bool:
+    return (
+        not _is_production_env()
+        and os.environ.get("MCP_ALLOW_SAMPLE_FIXTURE_IN_DEV", "").strip().lower() == "true"
+    )
+
+
+def _open_raw_db():
     password = Path("/run/secrets/db_api_password").read_text(encoding="ascii").strip()
     return psycopg.connect(
         host=DB_HOST,
@@ -119,7 +148,62 @@ def _default_db():
         password=password,
         row_factory=dict_row,
         connect_timeout=5,
+        options="-c statement_timeout=10000 -c lock_timeout=3000",
     )
+
+
+def _get_default_db_pool() -> PostgresConnectionPool:
+    global _db_pool
+    pool = _db_pool
+    if pool is None:
+        with _db_pool_lock:
+            pool = _db_pool
+            if pool is None:
+                pool = PostgresConnectionPool(
+                    _open_raw_db,
+                    max_size=DB_POOL_MAX,
+                    acquire_timeout=DB_POOL_ACQUIRE_TIMEOUT,
+                )
+                _db_pool = pool
+    return pool
+
+
+def _default_db():
+    return _get_default_db_pool().acquire()
+
+
+def close_default_db_pool() -> None:
+    global _db_pool
+    with _db_pool_lock:
+        pool = _db_pool
+        _db_pool = None
+    if pool is not None:
+        pool.close_all()
+
+
+def _record_rate_window(
+    buckets: dict[str, deque[float]],
+    key: str,
+    *,
+    now: float,
+    limit: int,
+    window: float = 60.0,
+) -> bool:
+    """Thread-safe bounded sliding-window rate check. Returns True if allowed."""
+    with _rate_lock:
+        if len(buckets) >= _MAX_RATE_TRACKED_KEYS and key not in buckets:
+            stale = [k for k, dq in buckets.items() if not dq or dq[-1] < now - window]
+            for k in stale:
+                buckets.pop(k, None)
+            while len(buckets) >= _MAX_RATE_TRACKED_KEYS:
+                buckets.pop(next(iter(buckets)), None)
+        recent = buckets[key]
+        while recent and recent[0] < now - window:
+            recent.popleft()
+        if len(recent) >= limit:
+            return False
+        recent.append(now)
+        return True
 
 
 class _RuntimeState:
@@ -128,7 +212,10 @@ class _RuntimeState:
     def __init__(self) -> None:
         self.db_factory: Callable[[], Any] = _default_db
         self.auth_mode: str = resolve_auth_mode(os.environ)
+        self.allowed_hosts: tuple[str, ...] = ALLOWED_HOSTS
         self.resource_config: ProtectedResourceConfig | None = build_resource_config_from_env(os.environ)
+        self.compat_resource_config: ProtectedResourceConfig | None = build_compat_resource_config_from_env(os.environ)
+        self.supabase_audiences: tuple[str, ...] = parse_supabase_audiences(os.environ)
         self.supabase_binder: SupabaseAccountBinder | None = None
         self.grant_checker: DualAuthorizationChecker | None = None
         self.github_fetch_enabled: bool = is_github_fetch_enabled(os.environ)
@@ -140,6 +227,7 @@ class _RuntimeState:
         self.research_pseudonym_salt: str | None = None
         self.research_max_outbox_pending: int = max(10, min(10000, int(os.environ.get("MAX_RESEARCH_OUTBOX_PENDING", "500"))))
         self.research_metrics: ResearchMetrics = ResearchMetrics()
+        self.scan_metrics: Counter[str] = Counter()
         self.installation_token_provider: Callable[[int, str, str], str | None] | None = None
         self.github_service: GitHubAppService | None = None
         self.billing_service: StripeBillingService | None = None
@@ -154,11 +242,22 @@ class _RuntimeState:
         if not project_url:
             return
         issuer = f"{project_url}/auth/v1"
-        jwks_url = f"{issuer}/.well-known/jwks.json"
-        self.jwks_cache = JWKSCache(jwks_url=jwks_url, ttl_seconds=600, max_stale_seconds=600)
+        explicit_jwks = os.environ.get("SUPABASE_JWKS_URL", "").strip()
+        if explicit_jwks and not _is_production_env():
+            jwks_url = explicit_jwks
+            allow_insecure = True
+        else:
+            jwks_url = f"{issuer}/.well-known/jwks.json"
+            allow_insecure = False
+        self.jwks_cache = JWKSCache(
+            jwks_url=jwks_url,
+            ttl_seconds=600,
+            max_stale_seconds=600,
+            allow_insecure_local_hosts=allow_insecure,
+        )
         self.supabase_binder = SupabaseAccountBinder(
             issuer=issuer,
-            audience=os.environ.get("SUPABASE_AUDIENCE", "authenticated").strip(),
+            audience=self.supabase_audiences,
             jwks_cache=self.jwks_cache,
             identity_store=PostgresIdentityStore(self.db_factory, auto_provision=True),
         )
@@ -199,7 +298,10 @@ def configure_runtime(
     *,
     db_factory: Callable[[], Any] | None = None,
     auth_mode: str | None = None,
+    allowed_hosts: tuple[str, ...] | None = None,
     resource_config: ProtectedResourceConfig | None = None,
+    compat_resource_config: ProtectedResourceConfig | None = None,
+    supabase_audiences: tuple[str, ...] | None = None,
     supabase_binder: SupabaseAccountBinder | None = None,
     grant_checker: DualAuthorizationChecker | None = None,
     github_fetch_enabled: bool | None = None,
@@ -222,8 +324,14 @@ def configure_runtime(
         if auth_mode not in {"invite_key", "supabase"}:
             raise ValueError("Invalid auth_mode")
         _state.auth_mode = auth_mode
+    if allowed_hosts is not None:
+        _state.allowed_hosts = tuple(allowed_hosts)
     if resource_config is not None:
         _state.resource_config = resource_config
+    if compat_resource_config is not None:
+        _state.compat_resource_config = compat_resource_config
+    if supabase_audiences is not None:
+        _state.supabase_audiences = tuple(supabase_audiences)
     if supabase_binder is not None:
         _state.supabase_binder = supabase_binder
     if grant_checker is not None:
@@ -270,6 +378,8 @@ def account() -> str:
 
 
 def _check_tool_scope(tool: str) -> dict[str, Any] | None:
+    if tool in DESKTOP_ONLY_TOOLS and not _desktop_client_allowed():
+        return {"error": {"code": "desktop_client_required", "message": "This tool requires a registered desktop AI client."}}
     return None
 
 
@@ -309,14 +419,37 @@ def authenticate(header: str) -> str | None:
     return principal.account_id if principal else None
 
 
-def authenticate_request(header: str) -> tuple[AuthenticatedAccount | None, int, dict[str, str]]:
+def _resource_config_for_request(
+    *,
+    host: str = "",
+    path: str = "",
+) -> ProtectedResourceConfig | None:
+    compat = _state.compat_resource_config
+    if compat is not None:
+        compat_host = urlparse(compat.resource).netloc
+        if (
+            path == "/.well-known/oauth-protected-resource/api/mcp"
+            or path == "/api/mcp"
+            or (host and host == compat_host)
+        ):
+            return compat
+    return _state.resource_config
+
+
+def authenticate_request(
+    header: str,
+    *,
+    request_host: str = "",
+    request_path: str = "",
+) -> tuple[AuthenticatedAccount | None, int, dict[str, str]]:
     """Authenticate an HTTP Authorization header according to MCP_AUTH_MODE.
 
     Returns ``(principal, http_status_if_denied, response_headers)``.
     Never logs or echoes the raw bearer token.
     """
     mode = _state.auth_mode
-    metadata_url = _state.resource_config.metadata_url if _state.resource_config else None
+    selected_cfg = _resource_config_for_request(host=request_host, path=request_path)
+    metadata_url = selected_cfg.metadata_url if selected_cfg else None
 
     def _oauth_headers(error: str | None = None, scope: str | None = None) -> dict[str, str]:
         if not metadata_url:
@@ -395,10 +528,7 @@ def execute(tool: str, operation, params: dict | None = None):
         log_activity(who, tool, "insufficient_scope", 0, scope_error, in_bytes, scan_kind)
         return scope_error
     now = monotonic()
-    recent = calls[who]
-    while recent and recent[0] < now - 60:
-        recent.popleft()
-    if len(recent) >= 60:
+    if not _record_rate_window(calls, who, now=now, limit=60):
         answer = {
             "error": {
                 "code": "rate_limited",
@@ -408,16 +538,23 @@ def execute(tool: str, operation, params: dict | None = None):
         }
         log_activity(who, tool, "rate_limited", 0, answer, in_bytes, scan_kind)
         return answer
-    recent.append(now)
     started = monotonic()
     try:
         answer = operation(who)
         outcome = "ok" if "error" not in answer else answer["error"]["code"]
-    except (ValueError, KeyError, httpx.HTTPError, psycopg.Error):
+    except (ValueError, KeyError, httpx.HTTPError, psycopg.Error, TimeoutError):
         answer = {"error": {"code": "internal", "message": "The service could not complete this call."}}
         outcome = "internal"
     log_activity(who, tool, outcome, monotonic() - started, answer, in_bytes, scan_kind)
     return answer
+
+
+def _is_device_github_scan(row) -> bool:
+    return bool(row is not None and row.get("kind") == "desktop" and row.get("github_repo"))
+
+
+def _is_folder_desktop_scan(row) -> bool:
+    return bool(row is not None and row.get("kind") == "desktop" and not row.get("github_repo"))
 
 
 def owned_scan(conn, who: str, scan_id: str):
@@ -429,7 +566,7 @@ def owned_scan(conn, who: str, scan_id: str):
         "SELECT * FROM mcp.scans WHERE id=%s AND account_id=%s AND status<>'deleted'",
         (parsed, UUID(who)),
     ).fetchone()
-    if row is not None and row["kind"] == "desktop" and not _desktop_client_allowed():
+    if _is_folder_desktop_scan(row) and not _desktop_client_allowed():
         return None
     return row
 
@@ -455,7 +592,7 @@ def _public_repository_access(owner: str, repo: str) -> bool | None:
 
 
 def _check_github_read_access(who: str, row, *, online_verified: bool = False) -> dict[str, Any] | None:
-    if row["kind"] != "github":
+    if row["kind"] != "github" and not _is_device_github_scan(row):
         return None
     installation_id = row.get("installation_id")
     repo_slug = row.get("github_repo") or ""
@@ -637,6 +774,7 @@ def data_status() -> dict:
         capabilities = [] if _state.auth_mode == "supabase" else ["sample"]
         if _state.github_fetch_enabled:
             capabilities.append("github")
+        capabilities.append("device_github")
         if _desktop_client_allowed():
             capabilities.append("desktop_bridge")
         if _state.gap_finder_enabled:
@@ -649,6 +787,8 @@ def data_status() -> dict:
             "capabilities": capabilities,
             "auth_mode": _state.auth_mode,
             "github_fetch_enabled": _state.github_fetch_enabled,
+            "device_github_enabled": True,
+            "local_folder_bridge_enabled": _desktop_client_allowed(),
             "gap_finder_enabled": _state.gap_finder_enabled,
             "research_enabled": _state.research_enabled,
         })
@@ -657,27 +797,106 @@ def data_status() -> dict:
 
 
 def _desktop_client_allowed() -> bool:
-    """Local scan tools require a registered desktop OAuth client ID."""
+    """Local folder scan tools require a registered desktop OAuth client ID."""
     principal = principal_context.get()
     allowed = {item.strip() for item in os.environ.get("MCP_DESKTOP_CLIENT_IDS", "").split(",") if item.strip()}
     return bool(principal and principal.auth_method == "supabase" and principal.client_id in allowed)
 
 
+def _create_scanner_pair_code(who: str) -> dict[str, Any]:
+    if _state.auth_mode == "supabase" and principal_context.get() is None:
+        return {"error": {"code": "not_authorized", "message": "Authentication is required."}}
+    code = secrets.token_urlsafe(24)
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO mcp.desktop_devices (account_id,pair_code_hash,pair_expires_at)
+               VALUES (%s,%s,now()+interval '10 minutes')""",
+            (UUID(who), sha256(code.encode()).hexdigest()),
+        )
+    return {"pair_code": code, "expires_in_seconds": 600}
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def pair_scanner() -> dict:
+    """Create a short-lived one-use code to pair an installed Encrypp scanner."""
+    return execute("pair_scanner", _create_scanner_pair_code)
+
+
 @server.tool(annotations=WRITE, structured_output=True)
 def pair_desktop() -> dict:
-    """Create a short-lived one-use code to pair an installed Encrypp scanner."""
+    """Create a short-lived one-use code to pair an installed Encrypp scanner (alias for pair_scanner)."""
+    return execute("pair_desktop", _create_scanner_pair_code)
+
+
+@server.tool(annotations=READ, structured_output=True)
+def list_devices() -> dict:
+    """List paired scanners for this account without exposing device tokens or browser folder IDs."""
     def run(who):
-        if not _desktop_client_allowed():
-            return {"error": {"code": "desktop_client_required", "message": "This tool requires a registered desktop AI client."}}
-        code = secrets.token_urlsafe(24)
         with db() as conn:
+            rows = conn.execute(
+                """SELECT d.id, d.label, d.accept_github, d.last_seen_at,
+                          d.token_expires_at, d.revoked_at, d.created_at,
+                          (d.token_hash IS NOT NULL
+                           AND d.revoked_at IS NULL
+                           AND d.token_expires_at > now()
+                           AND d.last_seen_at > now() - interval '2 minutes') AS online,
+                          (SELECT count(*) FROM mcp.desktop_folders f WHERE f.device_id = d.id) AS folder_count
+                     FROM mcp.desktop_devices d
+                    WHERE d.account_id = %s
+                      AND (d.token_hash IS NOT NULL OR d.revoked_at IS NOT NULL)
+                    ORDER BY d.created_at DESC, d.id ASC
+                    LIMIT 50""",
+                (UUID(who),),
+            ).fetchall()
+        devices = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "device_id": str(row["id"]),
+                "accept_github": bool(row.get("accept_github")),
+                "online": bool(row.get("online")),
+                "folder_count": int(row.get("folder_count") or 0),
+                "revoked": row.get("revoked_at") is not None,
+            }
+            if row.get("label"):
+                item["label"] = clean(str(row["label"]), 64)
+            if row.get("last_seen_at"):
+                item["last_seen_at"] = row["last_seen_at"].isoformat()
+            if row.get("token_expires_at"):
+                item["expires_at"] = row["token_expires_at"].isoformat()
+            devices.append(item)
+        return {"devices": devices}
+    return execute("list_devices", run)
+
+
+@server.tool(annotations=DELETE, structured_output=True)
+def revoke_device(device_id: str) -> dict:
+    """Revoke a paired scanner belonging to this account and cancel its unstarted queued jobs."""
+    def run(who):
+        try:
+            parsed_dev = UUID(device_id)
+        except ValueError:
+            return {"error": {"code": "invalid_input", "message": "Invalid device_id."}}
+        with db() as conn:
+            row = conn.execute(
+                """UPDATE mcp.desktop_devices
+                      SET revoked_at=coalesce(revoked_at, now()),
+                          token_hash=NULL,
+                          pair_code_hash=NULL
+                    WHERE id=%s AND account_id=%s
+                    RETURNING id""",
+                (parsed_dev, UUID(who)),
+            ).fetchone()
+            if row is None:
+                return {"error": {"code": "not_found", "message": "Device not found."}}
             conn.execute(
-                """INSERT INTO mcp.desktop_devices (account_id,pair_code_hash,pair_expires_at)
-                   VALUES (%s,%s,now()+interval '10 minutes')""",
-                (UUID(who), sha256(code.encode()).hexdigest()),
+                """UPDATE mcp.scans s
+                      SET status='canceled', error_code='device_revoked', finished_at=coalesce(finished_at, now())
+                     FROM mcp.desktop_jobs j
+                    WHERE j.scan_id=s.id AND j.device_id=%s AND s.account_id=%s AND s.status='queued'""",
+                (parsed_dev, UUID(who)),
             )
-        return {"pair_code": code, "expires_in_seconds": 600}
-    return execute("pair_desktop", run)
+        return {"device_id": str(parsed_dev), "revoked": True}
+    return execute("revoke_device", run, {"device_id": device_id})
 
 
 @server.tool(annotations=WRITE, structured_output=True)
@@ -699,35 +918,208 @@ def start_local_scan(folder_id: str) -> dict:
             ).fetchone()
             if folder is None:
                 return {"error": {"code": "desktop_offline", "message": "No paired online scanner has that folder ID."}}
-            pending = conn.execute(
-                """SELECT count(*) AS n FROM mcp.desktop_jobs j JOIN mcp.scans s ON s.id=j.scan_id
-                   WHERE s.account_id=%s AND s.status IN ('queued','analyzing')""",
-                (UUID(who),),
-            ).fetchone()["n"]
-            if pending >= MAX_PER_ACCOUNT_PENDING:
-                return {"error": {"code": "queue_full", "message": "Account local scan queue is full."}}
-            scan = conn.execute(
-                """INSERT INTO mcp.scans (account_id,kind,target,status,max_attempts)
-                   VALUES (%s,'desktop',%s,'queued',1) RETURNING id""",
-                (UUID(who), folder_id),
-            ).fetchone()
-            conn.execute(
-                "INSERT INTO mcp.desktop_jobs (scan_id,device_id,folder_id) VALUES (%s,%s,%s)",
-                (scan["id"], folder["device_id"], folder_id),
+            scan_id, reject_reason = PostgresFairQueue.admit_desktop_scan(
+                conn,
+                account_id=UUID(who),
+                device_id=folder["device_id"],
+                folder_id=folder_id,
+                max_per_account_pending=MAX_PER_ACCOUNT_PENDING,
             )
-        return {"scan_id": str(scan["id"]), "status": "queued"}
+            if reject_reason is not None:
+                _state.scan_metrics["saturation_rejections_total"] += 1
+                return {"error": {"code": "queue_full", "message": "Account local scan queue is full."}}
+        return {"scan_id": str(scan_id), "status": "queued"}
     return execute("start_local_scan", run, {"folder_id": folder_id})
 
 
-def _enforce_sample_quota(conn, acct_uuid: UUID) -> tuple[UUID | None, int, dict[str, Any] | None]:
-    """Apply resource limits without requiring a paid subscription for MCP tools."""
+def _cleanup_job_checkout(job_id: UUID | str) -> None:
+    """Clean up a job checkout via fetcher (and local work root in standalone tests)."""
+    try:
+        _state.http_client.delete(f"{FETCHER}/jobs/{job_id}", timeout=5)
+    except (httpx.HTTPError, OSError, ValueError):
+        pass
+    local_dir = WORK / str(job_id)
+    if local_dir.is_symlink():
+        local_dir.unlink(missing_ok=True)
+    elif local_dir.exists():
+        shutil.rmtree(local_dir, ignore_errors=True)
+
+
+def _enforce_free_daily_quota(conn, acct_uuid: UUID) -> dict[str, Any] | None:
+    """Apply daily scan limits across hosted server scan kinds (excluding local desktop scans)."""
     daily = conn.execute(
-        "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND created_at>=current_date",
+        "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND kind IN ('github', 'sample') AND created_at>=current_date",
         (acct_uuid,),
     ).fetchone()["n"]
-    if daily >= DEFAULT_DAILY_SAMPLE_LIMIT:
-        return None, MAX_PER_ACCOUNT_PENDING, {"error": {"code": "rate_limited", "message": "Daily scan limit reached."}}
-    return None, MAX_PER_ACCOUNT_PENDING, None
+    if daily >= MAX_PER_ACCOUNT_DAILY_SCANS:
+        _state.scan_metrics["daily_quota_rejections_total"] += 1
+        return {"error": {"code": "rate_limited", "message": "Daily scan limit reached."}}
+    return None
+
+
+def _admit_hosted_or_error(
+    conn,
+    *,
+    acct_uuid: UUID,
+    kind: str,
+    target: str,
+    commit_or_ref: str | None = None,
+    installation_id: int | None = None,
+    github_repo: str | None = None,
+) -> tuple[dict[str, Any], None] | tuple[None, dict[str, Any]]:
+    scan_id, position, reject_reason = PostgresFairQueue.admit_hosted_scan(
+        conn,
+        account_id=acct_uuid,
+        kind=kind,
+        target=target,
+        commit_or_ref=commit_or_ref,
+        installation_id=installation_id,
+        github_repo=github_repo,
+        reservation_id=None,
+        max_daily_scans=MAX_PER_ACCOUNT_DAILY_SCANS,
+        max_per_account_pending=MAX_PER_ACCOUNT_PENDING,
+        max_total_pending=MAX_TOTAL_PENDING,
+    )
+    if reject_reason == "rate_limited":
+        _state.scan_metrics["daily_quota_rejections_total"] += 1
+        return None, {"error": {"code": "rate_limited", "message": "Daily scan limit reached."}}
+    if reject_reason == "account_queue_full":
+        _state.scan_metrics["saturation_rejections_total"] += 1
+        return None, {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
+    if reject_reason == "service_queue_full":
+        _state.scan_metrics["saturation_rejections_total"] += 1
+        return None, {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
+    return {"scan_id": str(scan_id), "status": "queued", "position": position}, None
+
+
+def _validate_and_authorize_github_target(
+    who: str,
+    target: str,
+    installation_id: int | None,
+    ref: str,
+) -> tuple[tuple[Any, str], None] | tuple[None, dict[str, Any]]:
+    try:
+        parsed = parse_github_target(target)
+        validated_ref = parse_github_ref(ref) if ref else ""
+    except ValueError as exc:
+        return None, {"error": {"code": "invalid_input", "message": str(exc)}}
+    if installation_id is None:
+        public = _public_repository_access(parsed.owner, parsed.repo)
+        if public is False:
+            return None, {"error": {"code": "repository_not_authorized", "message": "A GitHub App installation is required for non-public repositories."}}
+        if public is None:
+            return None, {"error": {"code": "revalidation_required", "message": "Public GitHub access could not be verified."}}
+    else:
+        if isinstance(installation_id, bool) or installation_id <= 0:
+            return None, {"error": {"code": "repository_not_authorized", "message": "A valid GitHub App installation_id is required."}}
+        try:
+            current_access = _state.ensure_github_service().revalidate_repository_access(
+                account_id=who,
+                installation_id=installation_id,
+                owner=parsed.owner,
+                repo=parsed.repo,
+            )
+        except GitHubServiceError:
+            return None, {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
+        if not current_access:
+            return None, {"error": {"code": "github_access_revoked", "message": "GitHub repository access has been revoked."}}
+        try:
+            _state.ensure_grant_checker().check_at_submit(
+                account_id=who,
+                installation_id=installation_id,
+                target=parsed,
+            )
+        except GitHubAuthorizationError as exc:
+            return None, {"error": {"code": exc.code, "message": exc.message}}
+    return (parsed, validated_ref), None
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def start_device_repo_scan(
+    target: str,
+    installation_id: int | None = None,
+    ref: str = "",
+    device_id: str | None = None,
+) -> dict:
+    """Queue a GitHub repository scan on this account's paired online local scanner.
+
+    Available to authenticated browser and desktop AI clients; never falls back
+    to Oracle-hosted workers when no online GitHub-enabled device is paired.
+    """
+    def run(who):
+        acct_uuid = UUID(who)
+        if not isinstance(target, str) or not target.startswith("https://") or len(target) > 256:
+            return {"error": {"code": "invalid_input", "message": "Target must be a validated https://github.com/ URL."}}
+        parsed_dev_id: UUID | None = None
+        if device_id is not None:
+            if not isinstance(device_id, str) or not device_id.strip():
+                return {"error": {"code": "invalid_input", "message": "Invalid device_id."}}
+            try:
+                parsed_dev_id = UUID(device_id.strip())
+            except ValueError:
+                return {"error": {"code": "invalid_input", "message": "Invalid device_id."}}
+
+        auth_ok, auth_err = _validate_and_authorize_github_target(who, target, installation_id, ref)
+        if auth_err is not None:
+            return auth_err
+        parsed, validated_ref = auth_ok
+        repo_slug = f"{parsed.owner}/{parsed.repo}"
+
+        with db() as conn:
+            if parsed_dev_id is not None:
+                dev = conn.execute(
+                    """SELECT id FROM mcp.desktop_devices
+                        WHERE id=%s AND account_id=%s AND accept_github=true
+                          AND revoked_at IS NULL AND token_expires_at>now()
+                          AND last_seen_at>now()-interval '2 minutes'""",
+                    (parsed_dev_id, acct_uuid),
+                ).fetchone()
+                if dev is None:
+                    return {"error": {"code": "desktop_offline", "message": "The requested paired GitHub-enabled scanner is offline or unavailable."}}
+                selected_device_id = dev["id"]
+            else:
+                online_devs = conn.execute(
+                    """SELECT id FROM mcp.desktop_devices
+                        WHERE account_id=%s AND accept_github=true
+                          AND revoked_at IS NULL AND token_expires_at>now()
+                          AND last_seen_at>now()-interval '2 minutes'
+                        ORDER BY last_seen_at DESC, id ASC""",
+                    (acct_uuid,),
+                ).fetchall()
+                if not online_devs:
+                    return {"error": {"code": "desktop_offline", "message": "No paired online scanner with GitHub support is connected."}}
+                if len(online_devs) > 1:
+                    return {
+                        "error": {
+                            "code": "ambiguous_device",
+                            "message": "Multiple paired scanners are online; pass device_id from list_devices.",
+                            "device_ids": [str(d["id"]) for d in online_devs[:10]],
+                        }
+                    }
+                selected_device_id = online_devs[0]["id"]
+
+            scan_id, reject_reason = PostgresFairQueue.admit_desktop_scan(
+                conn,
+                account_id=acct_uuid,
+                device_id=selected_device_id,
+                job_type="github",
+                folder_id=None,
+                target=parsed.canonical_url,
+                commit_or_ref=validated_ref or None,
+                installation_id=installation_id,
+                github_repo=repo_slug,
+                max_per_account_pending=MAX_PER_ACCOUNT_PENDING,
+            )
+            if reject_reason is not None:
+                _state.scan_metrics["saturation_rejections_total"] += 1
+                return {"error": {"code": "queue_full", "message": "Account device scan queue is full."}}
+        return {"scan_id": str(scan_id), "device_id": str(selected_device_id), "status": "queued"}
+
+    return execute(
+        "start_device_repo_scan",
+        run,
+        {"target": target, "installation_id": installation_id, "ref": ref, "device_id": device_id},
+    )
 
 
 @server.tool(annotations=WRITE, structured_output=True)
@@ -739,7 +1131,7 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
             return {"error": {"code": "invalid_input", "message": "The scan target is invalid."}}
 
         if target.startswith("sample:"):
-            if _state.auth_mode == "supabase":
+            if _is_production_env() or (_state.auth_mode == "supabase" and not _allow_sample_fixture_in_dev()):
                 return {"error": {"code": "invalid_input", "message": "Hosted scanning accepts only validated GitHub repositories."}}
             if installation_id is not None or ref:
                 return {"error": {"code": "invalid_input", "message": "Sample scans do not accept installation_id or ref."}}
@@ -751,29 +1143,13 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
             if sample not in sample_list.json().get("samples", []):
                 return {"error": {"code": "not_found", "message": "Sample not found."}}
             with db() as conn:
-                reservation_id, max_queued, quota_error = _enforce_sample_quota(conn, acct_uuid)
-                if quota_error is not None:
-                    return quota_error
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')",
-                    (acct_uuid,),
-                ).fetchone()["n"] >= max_queued:
-                    if reservation_id is not None:
-                        PostgresUsageLedger.release(conn, reservation_id=reservation_id)
-                    return {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"
-                ).fetchone()["n"] >= MAX_TOTAL_PENDING:
-                    if reservation_id is not None:
-                        PostgresUsageLedger.release(conn, reservation_id=reservation_id)
-                    return {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
-                row = conn.execute(
-                    """INSERT INTO mcp.scans (account_id, kind, target, reservation_id)
-                       VALUES (%s, 'sample', %s, %s) RETURNING id""",
-                    (acct_uuid, target, reservation_id),
-                ).fetchone()
-                position = conn.execute("SELECT count(*) AS n FROM mcp.scans WHERE status='queued'").fetchone()["n"]
-            return {"scan_id": str(row["id"]), "status": "queued", "position": position}
+                accepted, rejected = _admit_hosted_or_error(
+                    conn,
+                    acct_uuid=acct_uuid,
+                    kind="sample",
+                    target=target,
+                )
+            return rejected if rejected is not None else accepted
 
         if target.startswith("https://"):
             if not _state.github_fetch_enabled:
@@ -783,61 +1159,33 @@ def start_scan(target: str, installation_id: int | None = None, ref: str = "") -
                         "message": "Hosted GitHub scanning is disabled until isolation and egress controls are verified.",
                     }
                 }
-            try:
-                parsed = parse_github_target(target)
-                validated_ref = parse_github_ref(ref) if ref else ""
-            except ValueError as exc:
-                return {"error": {"code": "invalid_input", "message": str(exc)}}
-            if installation_id is None:
-                public = _public_repository_access(parsed.owner, parsed.repo)
-                if public is False:
-                    return {"error": {"code": "repository_not_authorized", "message": "A GitHub App installation is required for non-public repositories."}}
-                if public is None:
-                    return {"error": {"code": "revalidation_required", "message": "Public GitHub access could not be verified."}}
-            else:
-                if isinstance(installation_id, bool) or installation_id <= 0:
-                    return {"error": {"code": "repository_not_authorized", "message": "A valid GitHub App installation_id is required."}}
-                try:
-                    current_access = _state.ensure_github_service().revalidate_repository_access(
-                        account_id=who, installation_id=installation_id,
-                        owner=parsed.owner, repo=parsed.repo,
-                    )
-                except GitHubServiceError:
-                    return {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
-                if not current_access:
-                    return {"error": {"code": "github_access_revoked", "message": "GitHub repository access has been revoked."}}
-                try:
-                    _state.ensure_grant_checker().check_at_submit(
-                        account_id=who,
-                        installation_id=installation_id,
-                        target=parsed,
-                    )
-                except GitHubAuthorizationError as exc:
-                    return {"error": {"code": exc.code, "message": exc.message}}
+            auth_ok, auth_err = _validate_and_authorize_github_target(who, target, installation_id, ref)
+            if auth_err is not None:
+                return auth_err
+            parsed, validated_ref = auth_ok
 
             repo_slug = f"{parsed.owner}/{parsed.repo}"
             with db() as conn:
-                reservation_id = None
-                max_queued = MAX_PER_ACCOUNT_PENDING
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE account_id=%s AND status IN ('queued','fetching','analyzing')",
-                    (acct_uuid,),
-                ).fetchone()["n"] >= max_queued:
-                    return {"error": {"code": "queue_full", "message": "Account scan queue is full."}}
-                if conn.execute(
-                    "SELECT count(*) AS n FROM mcp.scans WHERE status IN ('queued','fetching','analyzing')"
-                ).fetchone()["n"] >= MAX_TOTAL_PENDING:
-                    return {"error": {"code": "queue_full", "message": "The service scan queue is full."}}
-                row = conn.execute(
-                    """INSERT INTO mcp.scans
-                       (account_id, kind, target, commit, installation_id, github_repo, reservation_id)
-                       VALUES (%s, 'github', %s, %s, %s, %s, %s) RETURNING id""",
-                    (acct_uuid, parsed.canonical_url, validated_ref or None, installation_id, repo_slug, reservation_id),
-                ).fetchone()
-                position = conn.execute("SELECT count(*) AS n FROM mcp.scans WHERE status='queued'").fetchone()["n"]
-            return {"scan_id": str(row["id"]), "status": "queued", "position": position}
+                accepted, rejected = _admit_hosted_or_error(
+                    conn,
+                    acct_uuid=acct_uuid,
+                    kind="github",
+                    target=parsed.canonical_url,
+                    commit_or_ref=validated_ref or None,
+                    installation_id=installation_id,
+                    github_repo=repo_slug,
+                )
+            return rejected if rejected is not None else accepted
 
-        return {"error": {"code": "invalid_input", "message": "Target must be a validated https://github.com/ URL." if _state.auth_mode == "supabase" else "Target must be sample:<name> or a validated https://github.com/ URL."}}
+        sample_allowed = _allow_sample_fixture_in_dev() or _state.auth_mode != "supabase"
+        return {
+            "error": {
+                "code": "invalid_input",
+                "message": "Target must be sample:<name> or a validated https://github.com/ URL."
+                if sample_allowed
+                else "Target must be a validated https://github.com/ URL.",
+            }
+        }
 
     return execute("start_scan", run, {"target": target, "installation_id": installation_id, "ref": ref})
 
@@ -849,6 +1197,7 @@ def get_scan(scan_id: str, wait_seconds: int = 0) -> dict:
         if not 0 <= wait_seconds <= 20:
             return {"error": {"code": "invalid_input", "message": "wait_seconds must be between 0 and 20."}}
         end = monotonic() + wait_seconds
+        sleep_step = 0.5
         while True:
             with db() as conn:
                 row = owned_scan(conn, who, scan_id)
@@ -861,7 +1210,8 @@ def get_scan(scan_id: str, wait_seconds: int = 0) -> dict:
                 answer = scan_view(row, result)
             if row["status"] in ("done", "failed", "canceled") or monotonic() >= end:
                 return answer
-            time.sleep(min(0.5, max(0, end - monotonic())))
+            time.sleep(min(sleep_step, max(0.0, end - monotonic())))
+            sleep_step = min(2.0, sleep_step * 2.0)
     return execute("get_scan", run, {"scan_id": scan_id, "wait_seconds": wait_seconds})
 
 
@@ -901,7 +1251,7 @@ def list_findings(scan_id: str, triage: str = "review", min_severity: str = "inf
             answer = {"source": "scanner", "findings": page, "total": len(matches)}
             if next_offset < len(matches):
                 answer["next_cursor"] = str(next_offset)
-            scan_kind_val = row["kind"]
+            scan_kind_val = classify_scan_kind(row)
         if _state.research_enabled:
             agg_event = build_finding_filter_event(
                 research_actor_id=_research_actor(who),
@@ -965,18 +1315,22 @@ def list_scans(limit: int = 25) -> dict:
             return {"error": {"code": "invalid_input", "message": "The limit is invalid."}}
         with db() as conn:
             rows = conn.execute(
-                "SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR %s) ORDER BY created_at DESC LIMIT %s",
+                "SELECT * FROM mcp.scans WHERE account_id=%s AND status<>'deleted' AND (kind<>'desktop' OR github_repo IS NOT NULL OR %s) ORDER BY created_at DESC LIMIT %s",
                 (UUID(who), _desktop_client_allowed(), limit),
             ).fetchall()
-            github_rows = any(row["kind"] == "github" for row in rows)
-            if github_rows:
+            private_github_rows = any(
+                (row["kind"] == "github" or _is_device_github_scan(row))
+                and row.get("installation_id") is not None
+                for row in rows
+            )
+            if private_github_rows:
                 try:
                     _state.ensure_github_service().sync_user_installations(account_id=who)
                 except GitHubServiceError:
                     return {"error": {"code": "revalidation_required", "message": "GitHub access could not be revalidated."}}
             return {"scans": [
                 scan_view(row) for row in rows
-                if _check_github_read_access(who, row, online_verified=github_rows) is None
+                if _check_github_read_access(who, row, online_verified=private_github_rows) is None
             ]}
     return execute("list_scans", run, {"limit": limit})
 
@@ -1013,7 +1367,7 @@ def delete_scan(scan_id: str) -> dict:
             if row.get("reservation_id") and row["status"] in ("queued", "fetching", "analyzing"):
                 PostgresUsageLedger.release(conn, reservation_id=row["reservation_id"])
             conn.execute("DELETE FROM mcp.scans WHERE id=%s", (row["id"],))
-        shutil.rmtree(WORK / str(row["id"]), ignore_errors=True)
+        _cleanup_job_checkout(row["id"])
         return {"deleted": True}
     return execute("delete_scan", run, {"scan_id": scan_id})
 
@@ -1278,7 +1632,7 @@ def submit_conversation_example(
                     tool_trace=tool_trace,
                     scan_id=str(parsed_scan_id) if parsed_scan_id else "",
                     note=note,
-                    scan_kind=str(row["kind"]) if row is not None else "",
+                    scan_kind=classify_scan_kind(row) if row is not None else "",
                 )
             except ValueError as exc:
                 return {"error": {"code": "invalid_input", "message": str(exc)}}
@@ -1514,6 +1868,7 @@ def process_one(worker_id: str | None = None) -> bool:
                 (job,),
             )
             _settle_if_present(conn, reservation_id)
+        _state.scan_metrics["scans_done_total"] += 1
     except InterruptedError:
         with db() as conn:
             conn.execute(
@@ -1524,6 +1879,7 @@ def process_one(worker_id: str | None = None) -> bool:
                 (job,),
             )
             _release_if_present(conn, reservation_id)
+        _state.scan_metrics["scans_canceled_total"] += 1
     except (ValueError, KeyError, httpx.HTTPError, psycopg.Error):
         with db() as conn:
             row_now = conn.execute("SELECT cancel_requested_at FROM mcp.scans WHERE id=%s", (job,)).fetchone()
@@ -1536,6 +1892,7 @@ def process_one(worker_id: str | None = None) -> bool:
                     (job,),
                 )
                 _release_if_present(conn, reservation_id)
+                _state.scan_metrics["scans_canceled_total"] += 1
             elif retryable and attempts < max_attempts:
                 backoff_secs = min(300, 5 * (2 ** max(0, attempts - 1)))
                 conn.execute(
@@ -1555,16 +1912,20 @@ def process_one(worker_id: str | None = None) -> bool:
                     (code, job),
                 )
                 _release_if_present(conn, reservation_id)
+                _state.scan_metrics["scans_failed_total"] += 1
     finally:
         stop_event.set()
         hb_thread.join(timeout=2)
-        shutil.rmtree(WORK / str(job), ignore_errors=True)
+        _cleanup_job_checkout(job)
     return True
 
 
 def reap_and_recover() -> int:
-    """Reap expired worker leases and release reservations for terminal scans."""
+    """Reap expired worker leases, release reservations, and purge orphaned checkouts."""
     with db() as conn:
+        expired_rows = conn.execute(
+            "SELECT id FROM mcp.scans WHERE status IN ('fetching', 'analyzing') AND lease_expires_at < now()"
+        ).fetchall()
         reaped = PostgresFairQueue.reap_expired_leases(conn)
         conn.execute(
             """UPDATE mcp.usage_reservations r
@@ -1574,7 +1935,50 @@ def reap_and_recover() -> int:
                   AND r.status = 'reserved'
                   AND s.status IN ('failed', 'canceled', 'deleted')"""
         )
-        return reaped
+    if reaped > 0:
+        _state.scan_metrics["reaped_leases_total"] += reaped
+    for erow in expired_rows:
+        _cleanup_job_checkout(erow["id"])
+    return reaped
+
+
+def recover_interrupted_scans() -> None:
+    """Requeue or fail scans left in active states by an unexpected worker restart."""
+    with db() as conn:
+        interrupted = conn.execute(
+            "SELECT id FROM mcp.scans WHERE status IN ('fetching','analyzing')"
+        ).fetchall()
+        conn.execute(
+            """UPDATE mcp.scans
+                  SET status=CASE
+                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
+                          WHEN attempts<max_attempts THEN 'queued'
+                          ELSE 'failed'
+                      END,
+                      error_code=CASE
+                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
+                          WHEN attempts<max_attempts THEN NULL
+                          ELSE 'scan_failed'
+                      END,
+                      lease_owner=NULL,
+                      lease_expires_at=NULL,
+                      heartbeat_at=NULL,
+                      finished_at=CASE
+                          WHEN cancel_requested_at IS NOT NULL OR attempts>=max_attempts THEN now()
+                          ELSE NULL
+                      END
+                WHERE status IN ('fetching','analyzing')"""
+        )
+        conn.execute(
+            """UPDATE mcp.usage_reservations r
+                  SET status='released', settled_amount=0, updated_at=now()
+                 FROM mcp.scans s
+                WHERE r.scan_id = s.id
+                  AND r.status = 'reserved'
+                  AND s.status IN ('failed', 'canceled', 'deleted')"""
+        )
+    for row in interrupted:
+        _cleanup_job_checkout(row["id"])
 
 
 async def worker(worker_slot: int = 0, shutdown_event: asyncio.Event | None = None) -> None:
@@ -1627,47 +2031,22 @@ async def lifespan(_app: FastAPI):
     if not cfg_check["ok"] and os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging"):
         raise RuntimeError("Invalid hosted startup configuration: " + "; ".join(cfg_check["errors"]))
     _state.load_supabase_from_env()
-    with db() as conn:
-        conn.execute(
-            """UPDATE mcp.scans
-                  SET status=CASE
-                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
-                          WHEN attempts<max_attempts THEN 'queued'
-                          ELSE 'failed'
-                      END,
-                      error_code=CASE
-                          WHEN cancel_requested_at IS NOT NULL THEN 'canceled'
-                          WHEN attempts<max_attempts THEN NULL
-                          ELSE 'scan_failed'
-                      END,
-                      lease_owner=NULL,
-                      lease_expires_at=NULL,
-                      heartbeat_at=NULL,
-                      finished_at=CASE
-                          WHEN cancel_requested_at IS NOT NULL OR attempts>=max_attempts THEN now()
-                          ELSE NULL
-                      END
-                WHERE status IN ('fetching','analyzing')"""
-        )
-        conn.execute(
-            """UPDATE mcp.usage_reservations r
-                  SET status='released', settled_amount=0, updated_at=now()
-                 FROM mcp.scans s
-                WHERE r.scan_id = s.id
-                  AND r.status = 'reserved'
-                  AND s.status IN ('failed', 'canceled', 'deleted')"""
-        )
     shutdown_event = asyncio.Event()
-    tasks = [asyncio.create_task(worker(i, shutdown_event)) for i in range(WORKER_COUNT)]
+    tasks: list[asyncio.Task] = []
+    if MCP_EMBEDDED_WORKER:
+        recover_interrupted_scans()
+        tasks = [asyncio.create_task(worker(i, shutdown_event)) for i in range(WORKER_COUNT)]
     async with server.session_manager.run():
         yield
     shutdown_event.set()
-    try:
-        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10.0)
-    except asyncio.TimeoutError:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    if tasks:
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10.0)
+        except asyncio.TimeoutError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    close_default_db_pool()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -1712,8 +2091,10 @@ async def guard(request: Request, call_next):
     host = request.headers.get("host", "")
     origin = request.headers.get("origin")
     probe_paths = ("/healthz", "/readyz")
-    allowed_hosts = (ALLOWED_HOST, "127.0.0.1:8080", "localhost:8080") if request.url.path in probe_paths else (ALLOWED_HOST,)
-    if host not in allowed_hosts or (origin and origin not in ("http://" + ALLOWED_HOST, "https://" + ALLOWED_HOST)):
+    configured_hosts = _state.allowed_hosts or ALLOWED_HOSTS
+    allowed_hosts = (*configured_hosts, "127.0.0.1:8080", "localhost:8080") if request.url.path in probe_paths else configured_hosts
+    allowed_origins = {scheme + h for h in configured_hosts for scheme in ("http://", "https://")}
+    if host not in allowed_hosts or (origin and origin not in allowed_origins):
         return JSONResponse({"error": "invalid_host_or_origin"}, status_code=403)
     if not _state.billing_enabled and (
         request.url.path.startswith("/account/billing/")
@@ -1736,18 +2117,23 @@ async def guard(request: Request, call_next):
         return JSONResponse({"error": "payload_too_large"}, status_code=413)
     if request.url.path.startswith(protected_prefixes):
         key = request.headers.get("authorization", "")
-        principal, status_code, headers = authenticate_request(key)
+        principal, status_code, headers = authenticate_request(
+            key,
+            request_host=host,
+            request_path=request.url.path,
+        )
         if principal is None:
-            now = monotonic()
-            recent = bad_keys[request.client.host if request.client else "unknown"]
-            while recent and recent[0] < now - 60:
-                recent.popleft()
-            recent.append(now)
-            if len(recent) > 10:
+            allowed_bad = _record_rate_window(
+                bad_keys,
+                request.client.host if request.client else "unknown",
+                now=monotonic(),
+                limit=10,
+            )
+            if not allowed_bad:
                 await asyncio.sleep(1)
             error_code = "insufficient_scope" if status_code == 403 else "not_authorized"
             return JSONResponse({"error": error_code}, status_code=status_code, headers=headers)
-        if request.scope.get("path") == "/mcp" and MCP_HTTP_PATH != "/mcp":
+        if request.scope.get("path") in ("/mcp", "/api/mcp") and request.scope.get("path") != MCP_HTTP_PATH:
             request.scope["path"] = MCP_HTTP_PATH
         acct_tok = account_context.set(principal.account_id)
         prin_tok = principal_context.set(principal)
@@ -1767,6 +2153,8 @@ def healthz():
 
 class DesktopPairClaim(BaseModel):
     pair_code: str = Field(min_length=16, max_length=128)
+    accept_github: bool = False
+    label: str = Field(default="", max_length=64)
 
 
 class DesktopFolder(BaseModel):
@@ -1775,7 +2163,9 @@ class DesktopFolder(BaseModel):
 
 
 class DesktopJobFailure(BaseModel):
-    reason: str = Field(pattern=r"^(scanner_failed|sharing_declined|folder_unavailable|scan_timed_out)$")
+    reason: str = Field(
+        pattern=r"^(scanner_failed|sharing_declined|folder_unavailable|scan_timed_out|github_clone_failed|github_auth_required|github_repo_unavailable|job_canceled|unsupported_job_type)$"
+    )
 
 
 def _desktop_device(request: Request) -> dict | None:
@@ -1787,7 +2177,7 @@ def _desktop_device(request: Request) -> dict | None:
         return conn.execute(
             """UPDATE mcp.desktop_devices SET last_seen_at=now()
                WHERE token_hash=%s AND revoked_at IS NULL AND token_expires_at>now()
-               RETURNING id,account_id""",
+               RETURNING id,account_id,accept_github""",
             (token_hash,),
         ).fetchone()
 
@@ -1795,19 +2185,29 @@ def _desktop_device(request: Request) -> dict | None:
 @app.post("/desktop/pair/claim")
 def desktop_pair_claim(req: DesktopPairClaim):
     token = secrets.token_urlsafe(48)
+    clean_label = clean(req.label, 64)
     with db() as conn:
         row = conn.execute(
             """UPDATE mcp.desktop_devices
                SET pair_code_hash=NULL,pair_expires_at=NULL,token_hash=%s,
-                   token_expires_at=now()+interval '24 hours',last_seen_at=now()
+                   token_expires_at=now()+interval '24 hours',
+                   accept_github=%s,label=%s,last_seen_at=now()
                WHERE pair_code_hash=%s AND pair_expires_at>now()
                  AND token_hash IS NULL AND revoked_at IS NULL
                RETURNING id""",
-            (sha256(token.encode()).hexdigest(), sha256(req.pair_code.encode()).hexdigest()),
+            (sha256(token.encode()).hexdigest(), bool(req.accept_github), clean_label, sha256(req.pair_code.encode()).hexdigest()),
         ).fetchone()
     if row is None:
         return JSONResponse({"error": "invalid_or_expired_pair_code"}, status_code=403)
-    return JSONResponse({"device_id": str(row["id"]), "device_token": token, "expires_in_seconds": 86400}, headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        {
+            "device_id": str(row["id"]),
+            "device_token": token,
+            "expires_in_seconds": 86400,
+            "accept_github": bool(req.accept_github),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/desktop/folders")
@@ -1832,23 +2232,73 @@ def desktop_jobs(request: Request):
     device = _desktop_device(request)
     if device is None:
         return JSONResponse({"error": "not_authorized"}, status_code=401)
+    accept_github = bool(device.get("accept_github"))
     with db() as conn:
         rows = conn.execute(
-            """SELECT j.scan_id,j.folder_id FROM mcp.desktop_jobs j
-               JOIN mcp.scans s ON s.id=j.scan_id
-               WHERE j.device_id=%s AND s.account_id=%s
-                 AND s.status IN ('queued','analyzing')
-               ORDER BY j.created_at LIMIT 5""",
-            (device["id"], device["account_id"]),
+            """SELECT j.scan_id, j.job_type, j.folder_id,
+                      s.account_id, s.target, s.commit, s.installation_id, s.github_repo
+                 FROM mcp.desktop_jobs j
+                 JOIN mcp.scans s ON s.id=j.scan_id
+                WHERE j.device_id=%s AND s.account_id=%s
+                  AND s.status IN ('queued','analyzing')
+                  AND s.cancel_requested_at IS NULL
+                  AND (j.job_type='folder' OR %s)
+                ORDER BY j.created_at LIMIT 5""",
+            (device["id"], device["account_id"], accept_github),
         ).fetchall()
-        for row in rows:
+    delivered: list[dict[str, Any]] = []
+    for row in rows:
+        job_type = row.get("job_type") or "folder"
+        if job_type == "github":
+            denied = _check_github_read_access(
+                str(row["account_id"]),
+                {
+                    "kind": "desktop",
+                    "installation_id": row.get("installation_id"),
+                    "github_repo": row.get("github_repo"),
+                },
+            )
+            if denied is not None:
+                err_code = denied["error"]["code"]
+                if err_code in ("repository_not_authorized", "github_access_revoked"):
+                    with db() as conn:
+                        conn.execute(
+                            """UPDATE mcp.scans
+                                  SET status='failed', error_code=%s, finished_at=now()
+                                WHERE id=%s AND status IN ('queued','analyzing')""",
+                            (err_code, row["scan_id"]),
+                        )
+                continue
+        with db() as conn:
             conn.execute(
                 """UPDATE mcp.scans SET status='analyzing',started_at=coalesce(started_at,now())
-                   WHERE id=%s AND status='queued'""",
+                   WHERE id=%s AND status='queued' AND cancel_requested_at IS NULL""",
                 (row["scan_id"],),
             )
             conn.execute("UPDATE mcp.desktop_jobs SET claimed_at=coalesce(claimed_at,now()) WHERE scan_id=%s", (row["scan_id"],))
-    return JSONResponse({"jobs": [{"scan_id": str(row["scan_id"]), "folder_id": row["folder_id"]} for row in rows]}, headers={"Cache-Control": "no-store"})
+        if job_type == "github":
+            delivered.append({
+                "scan_id": str(row["scan_id"]),
+                "job_type": "github",
+                "target": row["target"],
+                "ref": row.get("commit") or "",
+            })
+        else:
+            delivered.append({
+                "scan_id": str(row["scan_id"]),
+                "job_type": "folder",
+                "folder_id": row["folder_id"],
+            })
+    return JSONResponse({"jobs": delivered}, headers={"Cache-Control": "no-store"})
+
+
+def _validated_desktop_commit(raw_commit: Any) -> str | None:
+    if not isinstance(raw_commit, str):
+        return None
+    s = raw_commit.strip().lower()
+    if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
+        return s
+    return None
 
 
 @app.post("/desktop/jobs/{scan_id}/complete")
@@ -1871,12 +2321,20 @@ async def desktop_complete(scan_id: str, request: Request):
             raise ValueError("invalid report")
     except (ValueError, UnicodeDecodeError):
         return JSONResponse({"error": "invalid_report"}, status_code=422)
-    summary = {key: clean(value, 100) if isinstance(value, str) else value for key, value in payload["summary"].items() if key in {"files_analyzed", "total_findings", "weak_count", "quantum_vulnerable_count", "coverage_gaps", "scanner_version", "data_version"} and isinstance(value, (int, str)) and not isinstance(value, bool)}
+    summary: dict[str, Any] = {}
+    for key, value in payload["summary"].items():
+        if key in {"files_analyzed", "total_findings", "weak_count", "quantum_vulnerable_count", "coverage_gaps", "scanner_version", "data_version"} and isinstance(value, (int, str)) and not isinstance(value, bool):
+            summary[key] = clean(value, 100) if isinstance(value, str) else value
+        elif key in {"findings_truncated", "coverage_truncated"} and isinstance(value, bool):
+            summary[key] = value
+    commit_sha = _validated_desktop_commit(payload.get("commit")) or _validated_desktop_commit(payload["summary"].get("commit"))
     findings = []
     for finding in payload["findings"][:500]:
         if not isinstance(finding, dict):
             continue
         item = {key: clean(value, 200) if isinstance(value, str) else value for key, value in finding.items() if key in {"id", "rule", "confidence", "status", "algorithm", "mode", "line", "replacement"} and isinstance(value, (str, int, float)) and not isinstance(value, bool)}
+        if isinstance(finding.get("flags"), list):
+            item["flags"] = [clean(str(fl), 48) for fl in finding["flags"][:8] if isinstance(fl, str) and clean(fl, 48)]
         item["triage"] = finding.get("triage") if finding.get("triage") in {"review", "background"} else "review"
         item["severity"] = finding.get("severity") if finding.get("severity") in {"info", "low", "medium", "high", "critical"} else "info"
         item["evidence"] = finding.get("evidence") if finding.get("evidence") in {"mentioned", "called", "implemented"} else "mentioned"
@@ -1903,7 +2361,10 @@ async def desktop_complete(scan_id: str, request: Request):
                ON CONFLICT (scan_id) DO NOTHING""",
             (parsed_id, json.dumps(summary), json.dumps(findings), json.dumps(coverage)),
         )
-        conn.execute("UPDATE mcp.scans SET status='done',finished_at=now() WHERE id=%s", (parsed_id,))
+        if commit_sha is not None:
+            conn.execute("UPDATE mcp.scans SET status='done',commit=%s,finished_at=now() WHERE id=%s", (commit_sha, parsed_id))
+        else:
+            conn.execute("UPDATE mcp.scans SET status='done',finished_at=now() WHERE id=%s", (parsed_id,))
     return {"scan_id": scan_id, "status": "done"}
 
 
@@ -1937,7 +2398,7 @@ def desktop_fail(scan_id: str, req: DesktopJobFailure, request: Request):
 
 @app.get("/readyz")
 def readyz():
-    checks: dict[str, bool] = {"db": False, "fetcher": False, "analyzer": False}
+    checks: dict[str, bool] = {"db": False, "fetcher": False}
     try:
         with db() as conn:
             conn.execute("SELECT 1")
@@ -1949,11 +2410,13 @@ def readyz():
         checks["fetcher"] = r.status_code == 200
     except httpx.HTTPError:
         pass
-    try:
-        r = _state.http_client.get(ANALYZER + "/healthz", timeout=3)
-        checks["analyzer"] = r.status_code == 200
-    except httpx.HTTPError:
-        pass
+    if MCP_EMBEDDED_WORKER:
+        checks["analyzer"] = False
+        try:
+            r = _state.http_client.get(ANALYZER + "/healthz", timeout=3)
+            checks["analyzer"] = r.status_code == 200
+        except httpx.HTTPError:
+            pass
     ok = all(checks.values())
     return JSONResponse({"ready": ok, "checks": checks}, status_code=200 if ok else 503)
 
@@ -1982,6 +2445,22 @@ def metrics(request: Request):
     snap["gap_finder_enabled"] = _state.gap_finder_enabled
     snap["billing_enabled"] = _state.billing_enabled
     snap["research_enabled"] = _state.research_enabled
+    snap["embedded_worker"] = MCP_EMBEDDED_WORKER
+    snap["configured_bounds"] = {
+        "worker_count": WORKER_COUNT,
+        "max_per_account_active": MAX_PER_ACCOUNT_ACTIVE,
+        "max_per_account_pending": MAX_PER_ACCOUNT_PENDING,
+        "max_total_pending": MAX_TOTAL_PENDING,
+        "max_per_account_daily_scans": MAX_PER_ACCOUNT_DAILY_SCANS,
+    }
+    snap["scan_counters"] = {
+        "scans_done_total": int(_state.scan_metrics["scans_done_total"]),
+        "scans_failed_total": int(_state.scan_metrics["scans_failed_total"]),
+        "scans_canceled_total": int(_state.scan_metrics["scans_canceled_total"]),
+        "reaped_leases_total": int(_state.scan_metrics["reaped_leases_total"]),
+        "saturation_rejections_total": int(_state.scan_metrics["saturation_rejections_total"]),
+        "daily_quota_rejections_total": int(_state.scan_metrics["daily_quota_rejections_total"]),
+    }
     snap["research_outbox"] = {
         "pending": int(outbox_counts["pending"]) if outbox_counts else 0,
         "failed": int(outbox_counts["failed"]) if outbox_counts else 0,
@@ -1989,17 +2468,34 @@ def metrics(request: Request):
     }
     if _state.jwks_cache is not None:
         snap["jwks"] = _state.jwks_cache.status_snapshot()
+    now_mono = monotonic()
+    with _rate_lock:
+        active_60s = sum(1 for dq in calls.values() if dq and dq[-1] >= now_mono - 60.0)
+        tracked_keys = len(calls)
+        bad_60s = sum(1 for dq in bad_keys.values() if dq and dq[-1] >= now_mono - 60.0)
+        pool_ref = _db_pool
+    snap["db_pool"] = pool_ref.snapshot() if pool_ref is not None else None
+    snap["rate_limiter"] = {
+        "active_accounts_last_60s": active_60s,
+        "tracked_account_buckets": tracked_keys,
+        "tracked_max_keys": _MAX_RATE_TRACKED_KEYS,
+        "bad_auth_sources_last_60s": bad_60s,
+    }
     return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/.well-known/oauth-protected-resource")
 @app.get("/.well-known/oauth-protected-resource/api/mcp")
 @app.get("/.well-known/oauth-protected-resource/mcp")
-def oauth_protected_resource_metadata():
-    if _state.resource_config is None:
+def oauth_protected_resource_metadata(request: Request):
+    selected = _resource_config_for_request(
+        host=request.headers.get("host", ""),
+        path=request.url.path,
+    )
+    if selected is None:
         return JSONResponse({"error": "oauth_not_enabled"}, status_code=404)
     return JSONResponse(
-        build_protected_resource_metadata(_state.resource_config),
+        build_protected_resource_metadata(selected),
         headers={"Cache-Control": "public, max-age=300"},
     )
 
@@ -2135,7 +2631,7 @@ def delete_account():
             metrics=_state.research_metrics,
         )
     for s in scans:
-        shutil.rmtree(WORK / str(s["id"]), ignore_errors=True)
+        _cleanup_job_checkout(s["id"])
     return {"deleted": True}
 
 
@@ -2636,8 +3132,8 @@ app.mount(
         json_response=True,
         host="127.0.0.1",
         transport_security=TransportSecuritySettings(
-            allowed_hosts=[ALLOWED_HOST],
-            allowed_origins=["http://" + ALLOWED_HOST, "https://" + ALLOWED_HOST],
+            allowed_hosts=list(ALLOWED_HOSTS),
+            allowed_origins=[scheme + h for h in ALLOWED_HOSTS for scheme in ("http://", "https://")],
         ),
     ),
 )

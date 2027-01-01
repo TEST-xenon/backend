@@ -15,8 +15,9 @@ from mcp_api.supabase_tokens import verify_supabase_oauth_token
 from mcp_api.token_errors import InvalidTokenError, MAX_TOKEN_LENGTH
 
 DEFAULT_SCOPES = (
-    "mcp:read",
-    "mcp:scan",
+    "openid",
+    "email",
+    "profile",
 )
 
 
@@ -132,13 +133,25 @@ Only tokens with a Supabase OAuth client_id are accepted. Scan entitlement and
 repository access remain separate server-side authorization decisions.
     """
 
-    def __init__(self, *, issuer: str, jwks_cache: JWKSCache, identity_store: IdentityStore,
-                 audience: str = "authenticated") -> None:
+    def __init__(
+        self,
+        *,
+        issuer: str,
+        jwks_cache: JWKSCache,
+        identity_store: IdentityStore,
+        audience: str | Sequence[str] = "authenticated",
+    ) -> None:
         _require_https_url(issuer, "issuer")
         if not issuer.endswith("/auth/v1"):
             raise ValueError("Supabase issuer must end with /auth/v1")
         self._issuer = issuer
-        self._audience = audience
+        if isinstance(audience, str):
+            audiences = tuple(part.strip() for part in audience.split(",") if part.strip())
+        else:
+            audiences = tuple(str(part).strip() for part in audience if isinstance(part, str) and part.strip())
+        if not audiences:
+            raise ValueError("audience must not be empty")
+        self._audience: str | tuple[str, ...] = audiences[0] if len(audiences) == 1 else audiences
         self._jwks_cache = jwks_cache
         self._store = identity_store
 

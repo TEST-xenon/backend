@@ -10,6 +10,11 @@ import subprocess
 from typing import Any
 from uuid import UUID
 
+try:
+    import resource as _posix_resource
+except ImportError:  # pragma: no cover - Windows hosts lack POSIX resource module
+    _posix_resource = None
+
 ALLOWED_EVIDENCE_CLASSES = frozenset({"mentioned", "called", "implemented", "verified"})
 FORBIDDEN_ENV_PREFIXES = (
     "AWS_",
@@ -124,11 +129,33 @@ def enforce_evidence_integrity(findings: list[dict[str, Any]]) -> list[dict[str,
     return findings
 
 
+def _apply_posix_limits(
+    *,
+    cpu_seconds: int,
+    memory_bytes: int,
+    max_output_bytes: int,
+    max_open_files: int = 256,
+) -> None:  # pragma: no cover - executed inside forked POSIX child process
+    if _posix_resource is None:
+        return
+    cpu = max(1, int(cpu_seconds))
+    _posix_resource.setrlimit(_posix_resource.RLIMIT_CPU, (cpu, cpu))
+    _posix_resource.setrlimit(_posix_resource.RLIMIT_CORE, (0, 0))
+    _posix_resource.setrlimit(_posix_resource.RLIMIT_FSIZE, (max_output_bytes, max_output_bytes))
+    _posix_resource.setrlimit(_posix_resource.RLIMIT_NOFILE, (max_open_files, max_open_files))
+    # RLIMIT_AS bounds total virtual address space so runaway inputs cannot OOM the host.
+    mem = max(256 * 1024 * 1024, int(memory_bytes))
+    _posix_resource.setrlimit(_posix_resource.RLIMIT_AS, (mem, mem))
+
+
 def run_isolated_process(
     argv: list[str],
     *,
     env: dict[str, str],
     timeout_seconds: int,
+    cwd: Path | None = None,
+    memory_limit_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_output_bytes: int = 32 * 1024 * 1024,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command in its own process group and terminate the group on timeout."""
     kwargs: dict[str, Any] = {
@@ -137,8 +164,16 @@ def run_isolated_process(
         "text": True,
         "env": env,
     }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     if os.name == "posix":
         kwargs["start_new_session"] = True
+        if _posix_resource is not None:
+            kwargs["preexec_fn"] = lambda: _apply_posix_limits(
+                cpu_seconds=timeout_seconds + 5,
+                memory_bytes=memory_limit_bytes,
+                max_output_bytes=max_output_bytes,
+            )
     proc = subprocess.Popen(argv, **kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)

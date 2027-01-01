@@ -28,7 +28,7 @@
 - Ordinary MCP calls never capture AI prompts or final answers; conversation examples exist only when explicitly submitted by a compatible client and confirmed by the user on `/research/review/{draft_id}`.
 - Every research submission containing a tool trace, code context, prompt, answer, or repository-derived detail creates a short-lived draft requiring authenticated user inspection of the exact payload (plus separate explicit checkbox approval for optional `code_context`) before entering `research-db`.
 - `check_snippet` is ephemeral (`persisted: false`, <=16 KiB, explicit `consent=true` required) and deletes temporary files immediately.
-- Local Go CLI `encrypp-inv scan` remains offline/local by default; `encrypp-inv share` is preview-only; `encrypp-inv desktop-connect --share-results` previews reduced findings and uploads only after interactive approval.
+- Local Go CLI `encrypp-inv scan` remains offline/local by default; `encrypp-inv share` is preview-only; for `encrypp-inv desktop-connect --share-results`, desktop source is analyzed locally, while reduced findings you interactively approve are sent to Encrypp on Oracle (omitting source bytes and absolute paths) and may be returned to your connected AI provider.
 
 ## Account Deletion & Research Withdrawal (`DELETE /account`, `DELETE /research/data`)
 - `DELETE /research/data` removes all pending drafts, pending outbox entries, and all `research-db` records matching the account's pseudonymous `research_actor_id`.

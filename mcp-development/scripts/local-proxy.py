@@ -24,6 +24,7 @@ class Handler(BaseHTTPRequestHandler):
                 if key.lower() not in ("connection", "transfer-encoding", "content-length"):
                     self.send_header(key, value)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
             connection.close()
@@ -35,4 +36,9 @@ class Handler(BaseHTTPRequestHandler):
     do_DELETE = forward
 
 
-ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+class ProxyServer(ThreadingHTTPServer):
+    request_queue_size = 256
+    daemon_threads = True
+
+
+ProxyServer(("0.0.0.0", 8080), Handler).serve_forever()

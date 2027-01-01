@@ -184,3 +184,78 @@ def test_run_isolated_process_and_timeout(tmp_path: Path) -> None:
             timeout_seconds=1,
         )
     assert exc.value.code == "scan_timed_out"
+
+
+def test_fetcher_cleanup_and_symlink_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(fetcher_app, "WORK", work)
+    client = TestClient(fetcher_app.app)
+
+    jid = str(uuid4())
+    job_dir = work / jid
+    (job_dir / "src").mkdir(parents=True)
+    (job_dir / "src" / "a.py").write_text("import ssl\n", encoding="utf-8")
+
+    # Path traversal cleanup is rejected with 400.
+    assert client.delete("/jobs/not-a-uuid").status_code == 400
+
+    # Valid job cleanup removes checkout cleanly.
+    resp = client.delete(f"/jobs/{jid}")
+    assert resp.status_code == 200
+    assert resp.json() == {"deleted": True}
+    assert not job_dir.exists()
+
+    # Non-regular symlink or escaping files are stripped/rejected.
+    checkout = tmp_path / "sym-src"
+    checkout.mkdir()
+    (checkout / "good.py").write_text("x = 1\n", encoding="utf-8")
+    link = checkout / "evil_link"
+    try:
+        link.symlink_to(tmp_path / "outside")
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows environment")
+    count, _ = sanitize_and_verify_checkout(checkout, max_files=10, max_bytes=1024)
+    assert count == 1
+    assert not link.exists()
+
+
+def test_fetcher_sample_endpoints_blocked_in_production(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ENCRYPP_ENV", "production")
+    monkeypatch.setattr(fetcher_app, "SAMPLES", tmp_path)
+    monkeypatch.setattr(fetcher_app, "WORK", tmp_path)
+    client = TestClient(fetcher_app.app)
+
+    assert client.get("/samples").status_code == 403
+    assert client.post("/copy-sample", json={"job_id": str(uuid4()), "sample": "python"}).status_code == 403
+
+
+def test_public_repository_check_transient_errors_return_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetcher_app, "_verify_github_dns_public", lambda: None)
+    req = fetcher_app.PublicRepoRequest(owner="acme", repo="busy-repo")
+
+    def raise_blocking(*_args, **_kwargs):
+        raise BlockingIOError(11, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(fetcher_app, "_run_git_with_optional_token", raise_blocking)
+    with pytest.raises(HTTPException) as exc:
+        fetcher_app.check_public(req)
+    assert exc.value.status_code == 503
+    assert exc.value.detail == "public_check_unavailable"
+
+    monkeypatch.setattr(
+        fetcher_app,
+        "_run_git_with_optional_token",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=128, stdout="", stderr="fatal: unable to fork"),
+    )
+    with pytest.raises(HTTPException) as exc2:
+        fetcher_app.check_public(req)
+    assert exc2.value.status_code == 503
+    assert exc2.value.detail == "public_check_unavailable"
+
+
+

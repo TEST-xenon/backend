@@ -56,6 +56,7 @@ services:
       FETCHER_URL: http://fetcher:8080
       ANALYZER_URL: http://analyzer:8080
       WORK_ROOT: /work
+      MCP_EMBEDDED_WORKER: "false"
       MCP_ALLOWED_HOST: ${MCP_ALLOWED_HOST:-127.0.0.1:8090}
       MCP_AUTH_MODE: ${MCP_AUTH_MODE:-invite_key}
       GITHUB_FETCH_ENABLED: ${GITHUB_FETCH_ENABLED:-false}
@@ -67,10 +68,37 @@ services:
       RESEARCH_PSEUDONYM_SALT_FILE: /run/secrets/research_pseudonym_salt
       WORKER_COUNT: "1"
     secrets: [db_api_password, research_ingest_token, research_pseudonym_salt]
-    volumes: ["checkout:/work"]
     depends_on: {db: {condition: service_healthy}, fetcher: {condition: service_healthy}, analyzer: {condition: service_healthy}, research-ingest: {condition: service_healthy}}
     networks: [edge, data, fetchnet, scannet, researchnet]
     healthcheck: *http-health
+    cpus: 0.5
+    mem_limit: 512m
+
+  worker:
+    <<: *service
+    build: {context: ../mcp, dockerfile: services/api/Dockerfile}
+    command: ["python", "-m", "mcp_api.worker"]
+    environment:
+      ENCRYPP_ENV: ${ENCRYPP_ENV:-local}
+      DB_HOST: db
+      DB_NAME: mcp
+      DB_USER: api_app
+      FETCHER_URL: http://fetcher:8080
+      ANALYZER_URL: http://analyzer:8080
+      WORK_ROOT: /work
+      MCP_EMBEDDED_WORKER: "false"
+      MCP_ALLOWED_HOST: ${MCP_ALLOWED_HOST:-127.0.0.1:8090}
+      MCP_AUTH_MODE: ${MCP_AUTH_MODE:-invite_key}
+      GITHUB_FETCH_ENABLED: ${GITHUB_FETCH_ENABLED:-false}
+      GAP_FINDER_ENABLED: ${GAP_FINDER_ENABLED:-false}
+      RESEARCH_ENABLED: ${RESEARCH_ENABLED:-false}
+      RESEARCH_INGEST_URL: http://research-ingest:8080
+      RESEARCH_INGEST_TOKEN_FILE: /run/secrets/research_ingest_token
+      RESEARCH_PSEUDONYM_SALT_FILE: /run/secrets/research_pseudonym_salt
+      WORKER_COUNT: "1"
+    secrets: [db_api_password, research_ingest_token, research_pseudonym_salt]
+    depends_on: {db: {condition: service_healthy}, fetcher: {condition: service_healthy}, analyzer: {condition: service_healthy}, research-ingest: {condition: service_healthy}}
+    networks: [data, fetchnet, scannet, researchnet]
     cpus: 0.5
     mem_limit: 512m
 
@@ -84,7 +112,7 @@ services:
     healthcheck: *http-health
     cpus: 0.5
     mem_limit: 1536m
-    pids_limit: 50
+    pids_limit: 96
 
   analyzer:
     <<: *service

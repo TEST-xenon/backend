@@ -1,11 +1,16 @@
 from pathlib import Path
+from typing import Any
 from uuid import UUID
+import asyncio
 import os
+import re
 import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 
+import anyio
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -25,9 +30,31 @@ from mcp_fetcher.github_fetch import (
     validate_ref,
 )
 
+MAX_CONFIGURABLE_FILES = DEFAULT_MAX_FILES
+MAX_CONFIGURABLE_BYTES = DEFAULT_MAX_BYTES
+DEFAULT_HOSTED_MAX_FILES = 50_000
+DEFAULT_HOSTED_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB per-job checkout cap
+_UUID_RE = re.compile(r"^[0-9a-f-]{36}$")
+
 app = FastAPI(docs_url=None, redoc_url=None)
 WORK = Path(os.environ.get("WORK_ROOT", "/work"))
 SAMPLES = Path(os.environ.get("SAMPLE_ROOT", "/samples"))
+
+
+def _configured_max_files() -> int:
+    try:
+        val = int(os.environ.get("FETCH_MAX_FILES", str(DEFAULT_HOSTED_MAX_FILES)))
+    except ValueError:
+        return DEFAULT_HOSTED_MAX_FILES
+    return max(1, min(MAX_CONFIGURABLE_FILES, val))
+
+
+def _configured_max_bytes() -> int:
+    try:
+        val = int(os.environ.get("FETCH_MAX_BYTES", str(DEFAULT_HOSTED_MAX_BYTES)))
+    except ValueError:
+        return DEFAULT_HOSTED_MAX_BYTES
+    return max(1024, min(MAX_CONFIGURABLE_BYTES, val))
 
 
 class CopyRequest(BaseModel):
@@ -42,14 +69,30 @@ class GitHubFetchRequest(BaseModel):
     commit_sha: str | None = Field(default=None, min_length=40, max_length=40)
     ref: str | None = Field(default=None, min_length=1, max_length=200)
     token: str | None = Field(default=None, max_length=256)
-    max_files: int = Field(default=DEFAULT_MAX_FILES, ge=1, le=DEFAULT_MAX_FILES)
-    max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=1, le=DEFAULT_MAX_BYTES)
+    max_files: int = Field(default_factory=lambda: _configured_max_files(), ge=1, le=DEFAULT_MAX_FILES)
+    max_bytes: int = Field(default_factory=lambda: _configured_max_bytes(), ge=1, le=DEFAULT_MAX_BYTES)
     timeout_seconds: int = Field(default=DEFAULT_FETCH_TIMEOUT_SECONDS, ge=5, le=300)
 
 
 class PublicRepoRequest(BaseModel):
     owner: str = Field(min_length=1, max_length=39)
     repo: str = Field(min_length=1, max_length=100)
+
+
+_PUBLIC_CHECK_SEMAPHORE = threading.BoundedSemaphore(4)
+_ASYNC_CHECK_SEMAPHORE: asyncio.Semaphore | None = None
+_ASYNC_INFLIGHT: dict[tuple[str, str], asyncio.Future[dict[str, bool]]] = {}
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_PUBLIC_CHECKS: dict[tuple[str, str], tuple[threading.Event, dict[str, Any]]] = {}
+_NOT_PUBLIC_GIT_ERRORS = (
+    "repository not found",
+    "could not read username",
+    "terminal prompts disabled",
+    "authentication failed",
+    "does not appear to be a git repository",
+    "returned error: 403",
+    "returned error: 404",
+)
 
 
 def _verify_github_dns_public() -> None:
@@ -105,11 +148,15 @@ def healthz() -> dict[str, object]:
 
 @app.get("/samples")
 def samples() -> dict[str, list[str]]:
+    if os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging"):
+        raise HTTPException(403, "sample_disabled")
     return {"samples": sorted(p.name for p in SAMPLES.iterdir() if p.is_dir() and not p.is_symlink())}
 
 
 @app.post("/copy-sample")
 def copy_sample(req: CopyRequest) -> dict[str, str]:
+    if os.environ.get("ENCRYPP_ENV", "local").strip().lower() in ("production", "hosted", "staging"):
+        raise HTTPException(403, "sample_disabled")
     source = SAMPLES / req.sample
     if not source.is_dir() or source.is_symlink():
         raise HTTPException(404, "sample_not_found")
@@ -135,33 +182,96 @@ def copy_sample(req: CopyRequest) -> dict[str, str]:
     return {"status": "copied"}
 
 
-@app.post("/check-public")
 def check_public(req: PublicRepoRequest) -> dict[str, bool]:
     """Confirm a canonical GitHub repository is anonymously readable.
 
-    Git runs without ambient credentials or a token. This endpoint is internal
-    to the hosted stack and is checked again at job start and result reads.
+    Git runs without ambient credentials or a token (ls-remote only; no clone
+    or /work checkout). Intentionally stays available even when Oracle-hosted
+    cloning (GITHUB_FETCH_ENABLED=false) is off so paired-device GitHub jobs
+    can still validate public visibility. Concurrent checks for the same
+    repository share the in-flight probe (no post-completion caching) and
+    subprocess concurrency is bounded to stay safely below container pids_limit.
     """
-    if not is_github_fetch_enabled():
-        raise HTTPException(403, "github_fetch_disabled")
+    key = (req.owner.lower(), req.repo.lower())
+    owner_exec = False
+    with _INFLIGHT_LOCK:
+        entry = _INFLIGHT_PUBLIC_CHECKS.get(key)
+        if entry is None:
+            entry = (threading.Event(), {})
+            _INFLIGHT_PUBLIC_CHECKS[key] = entry
+            owner_exec = True
+    done_event, outcome = entry
+    if not owner_exec:
+        done_event.wait(timeout=35)
+        if "result" in outcome:
+            return outcome["result"]
+        if "exc" in outcome:
+            raise outcome["exc"]
+        raise HTTPException(503, "public_check_unavailable")
+
     try:
         _verify_github_dns_public()
         argv = build_ls_remote_argv(owner=req.owner, repo=req.repo)
-        with tempfile.TemporaryDirectory() as tmp:
-            result = _run_git_with_optional_token(
-                argv, timeout_seconds=30, tmp_dir=Path(tmp), token=None,
-            )
+        with _PUBLIC_CHECK_SEMAPHORE:
+            with tempfile.TemporaryDirectory() as tmp:
+                result = _run_git_with_optional_token(
+                    argv, timeout_seconds=30, tmp_dir=Path(tmp), token=None,
+                )
         if result.returncode != 0 or not result.stdout.strip():
-            raise HTTPException(404, "repository_not_public")
+            stderr_raw = getattr(result, "stderr", "") or ""
+            stderr_lower = stderr_raw.lower()
+            if not stderr_lower or any(marker in stderr_lower for marker in _NOT_PUBLIC_GIT_ERRORS):
+                raise HTTPException(404, "repository_not_public")
+            raise HTTPException(503, "public_check_unavailable")
         sha = result.stdout.splitlines()[0].split("\t", 1)[0].strip()
         validate_commit_sha(sha)
-        return {"public": True}
+        res = {"public": True}
+        outcome["result"] = res
+        return res
+    except HTTPException as exc:
+        outcome["exc"] = exc
+        raise
     except FetchSecurityError as exc:
-        if exc.code == "invalid_input":
-            raise HTTPException(422, "invalid_input") from None
-        raise HTTPException(503, "public_check_unavailable") from None
-    except subprocess.TimeoutExpired:
-        raise HTTPException(503, "public_check_unavailable") from None
+        http_exc = HTTPException(422, "invalid_input") if exc.code == "invalid_input" else HTTPException(503, "public_check_unavailable")
+        outcome["exc"] = http_exc
+        raise http_exc from None
+    except (subprocess.TimeoutExpired, OSError):
+        http_exc = HTTPException(503, "public_check_unavailable")
+        outcome["exc"] = http_exc
+        raise http_exc from None
+    finally:
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_PUBLIC_CHECKS.get(key) is entry:
+                _INFLIGHT_PUBLIC_CHECKS.pop(key, None)
+        done_event.set()
+
+
+@app.post("/check-public")
+async def check_public_endpoint(req: PublicRepoRequest) -> dict[str, bool]:
+    """Bounded async wrapper so queued concurrent checks do not spawn extra OS threads."""
+    global _ASYNC_CHECK_SEMAPHORE
+    if _ASYNC_CHECK_SEMAPHORE is None:
+        _ASYNC_CHECK_SEMAPHORE = asyncio.Semaphore(4)
+    key = (req.owner.lower(), req.repo.lower())
+    existing = _ASYNC_INFLIGHT.get(key)
+    if existing is not None:
+        return await asyncio.shield(existing)
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, bool]] = loop.create_future()
+    _ASYNC_INFLIGHT[key] = fut
+    try:
+        async with _ASYNC_CHECK_SEMAPHORE:
+            res = await anyio.to_thread.run_sync(check_public, req)
+        if not fut.done():
+            fut.set_result(res)
+        return res
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        if _ASYNC_INFLIGHT.get(key) is fut:
+            _ASYNC_INFLIGHT.pop(key, None)
 
 
 @app.post("/fetch-github")
@@ -242,8 +352,8 @@ def fetch_github(req: GitHubFetchRequest) -> dict[str, object]:
 
         files_seen, bytes_seen = sanitize_and_verify_checkout(
             destination,
-            max_files=req.max_files,
-            max_bytes=req.max_bytes,
+            max_files=min(req.max_files, _configured_max_files()),
+            max_bytes=min(req.max_bytes, _configured_max_bytes()),
         )
         return {
             "status": "fetched",
@@ -268,3 +378,26 @@ def fetch_github(req: GitHubFetchRequest) -> dict[str, object]:
     except Exception:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(500, "fetch_failed") from None
+
+
+@app.delete("/jobs/{job_id}")
+def cleanup_job(job_id: str) -> dict[str, bool]:
+    """Delete a job checkout directory strictly confined under ``WORK``."""
+    try:
+        parsed = str(UUID(job_id))
+    except ValueError:
+        raise HTTPException(400, "invalid_job_id") from None
+    if not _UUID_RE.fullmatch(parsed):
+        raise HTTPException(400, "invalid_job_id")
+    root = WORK.resolve()
+    job_dir = WORK / parsed
+    if job_dir.is_symlink():
+        job_dir.unlink(missing_ok=True)
+        return {"deleted": True}
+    if job_dir.exists():
+        try:
+            job_dir.resolve().relative_to(root)
+        except ValueError:
+            raise HTTPException(400, "path_escape") from None
+        shutil.rmtree(job_dir, ignore_errors=True)
+    return {"deleted": True}
